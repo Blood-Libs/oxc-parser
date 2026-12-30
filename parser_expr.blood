@@ -67,7 +67,9 @@ priv fn parse_assignment_expr_inner(mut p: Parser) -> ExprId {
                         is_override: false,
                         span: param_tok.span,
                     })
-                    return parse_arrow_body(mut p, start, .None, [pid], .None, true)
+                    let one_param: Vec<ParamId> = Vec.with_capacity<ParamId>(1)
+                    one_param.push(pid)
+                    return parse_arrow_body(mut p, start, .None, move one_param, .None, true)
                 }
                 p_rewind(mut p, cp)
             }
@@ -91,12 +93,14 @@ priv fn parse_assignment_expr_inner(mut p: Parser) -> ExprId {
                 is_override: false,
                 span: id.span,
             })
-            return parse_arrow_body(mut p, start, .None, [pid], .None, false)
+            let one_param: Vec<ParamId> = Vec.with_capacity<ParamId>(1)
+            one_param.push(pid)
+            return parse_arrow_body(mut p, start, .None, move one_param, .None, false)
         }
     }
 
     // Parenthesized arrow function: `(...) => ...` / `(...): Ret => ...`
-    if p_at(p, .LParen) {
+    if p_at(p, .LParen) && looks_like_paren_arrow(p) {
         let cp = p_checkpoint(p)
         let arrow_opt = try_parse_paren_arrow(mut p, start, false)
         if arrow_opt is .Some(eid) {
@@ -173,6 +177,139 @@ priv fn parse_yield_expr(mut p: Parser) -> ExprId {
     let delegate = p_eat(mut p, .Star)
     let arg = parse_assignment_expr(mut p)
     p.arena.alloc_expr(.Yield { arg: .Some(arg), delegate }, p_end_span(p, start))
+}
+
+/// Fast allocation-free byte scan checking whether `(...)` starting at current `(` can
+/// possibly be a parenthesized arrow function (`(...) =>` or TS `(...): Ret =>`).
+/// Conservative on template literals and `/` inside parens (returns `true` so full parser decides).
+priv fn looks_like_paren_arrow(p: Parser) -> bool {
+    let bytes: [u8] = p.lex.source
+    let n = bytes.len
+    let pos = p.tok.span.end
+    while pos < n {
+        let b = bytes[pos]
+        if (ASCII_CLASS[b.to_u64()] & (CLS_WS | CLS_NL)) != 0u8 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos >= n {
+        return false
+    }
+    let first = bytes[pos]
+    if first == '<'
+        || first == '('
+        || first == '\''
+        || first == '"'
+        || first == '`'
+        || (first >= '0' && first <= '9')
+        || first == '!'
+        || first == '~'
+        || first == '+'
+        || first == '-'
+    {
+        return false
+    }
+    let depth: u64 = 1
+    while pos < n && depth > 0 {
+        let b = bytes[pos]
+        if b == '(' {
+            depth += 1
+            pos += 1
+        } else if b == ')' {
+            depth -= 1
+            pos += 1
+        } else if b == '\'' || b == '"' {
+            let q = b
+            pos += 1
+            while pos < n {
+                let sb = bytes[pos]
+                if sb == '\\' {
+                    pos += 2
+                } else if sb == q {
+                    pos += 1
+                    break
+                } else if sb == '\n' || sb == '\r' {
+                    break
+                } else {
+                    pos += 1
+                }
+            }
+        } else if b == '`' {
+            return true
+        } else if b == '/' {
+            if pos + 1 < n && bytes[pos + 1] == '/' {
+                pos += 2
+                while pos < n && bytes[pos] != '\n' && bytes[pos] != '\r' {
+                    pos += 1
+                }
+            } else if pos + 1 < n && bytes[pos + 1] == '*' {
+                pos += 2
+                while pos + 1 < n {
+                    if bytes[pos] == '*' && bytes[pos + 1] == '/' {
+                        pos += 2
+                        break
+                    }
+                    pos += 1
+                }
+            } else {
+                return true
+            }
+        } else {
+            pos += 1
+        }
+    }
+    if depth != 0 {
+        return false
+    }
+    // Check token immediately following matching `)`
+    let saw_nl = false
+    while pos < n {
+        let b = bytes[pos]
+        if b < 128u8 {
+            let cls = ASCII_CLASS[b.to_u64()]
+            if (cls & CLS_WS) != 0u8 {
+                pos += 1
+            } else if (cls & CLS_NL) != 0u8 {
+                saw_nl = true
+                pos += 1
+            } else if b == '/' && pos + 1 < n {
+                let nb = bytes[pos + 1]
+                if nb == '/' {
+                    pos += 2
+                    while pos < n && bytes[pos] != '\n' && bytes[pos] != '\r' {
+                        pos += 1
+                    }
+                } else if nb == '*' {
+                    pos += 2
+                    while pos + 1 < n {
+                        if bytes[pos] == '\n' || bytes[pos] == '\r' {
+                            saw_nl = true
+                        }
+                        if bytes[pos] == '*' && bytes[pos + 1] == '/' {
+                            pos += 2
+                            break
+                        }
+                        pos += 1
+                    }
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        } else {
+            return true
+        }
+    }
+    if pos + 1 < n && bytes[pos] == '=' && bytes[pos + 1] == '>' {
+        return !saw_nl
+    }
+    if p_is_ts(p) && pos < n && bytes[pos] == ':' {
+        return true
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +432,7 @@ priv fn parse_arrow_body(
 // Pratt Binary / Logical / TS `as` & `satisfies` Expressions
 // ---------------------------------------------------------------------------
 
+@inline
 priv fn binary_prec(kind: TokenKind, in_allowed: bool, is_ts: bool, has_nl: bool) -> u64 {
     match kind {
         .Pipe2 | .Question2 => 1,
@@ -549,7 +687,7 @@ priv fn parse_member_only(mut p: Parser) -> ExprId {
     while true {
         if p_eat(mut p, .Dot) {
             if p_at(p, .PrivateIdent) {
-                let pname = p.cur_str.clone()
+                let pname = p_cur_private_name(p)
                 let psp = p.tok.span
                 p_advance(mut p)
                 cur = p.arena.alloc_expr(
@@ -626,7 +764,7 @@ priv fn parse_postfix_chain(mut p: Parser, base: ExprId, start: u64) -> ExprId {
     while true {
         if p_eat(mut p, .Dot) {
             if p_at(p, .PrivateIdent) {
-                let pname = p.cur_str.clone()
+                let pname = p_cur_private_name(p)
                 let psp = p.tok.span
                 p_advance(mut p)
                 cur = p.arena.alloc_expr(
@@ -675,7 +813,7 @@ priv fn parse_postfix_chain(mut p: Parser, base: ExprId, start: u64) -> ExprId {
                     )
                 }
             } else if p_at(p, .PrivateIdent) {
-                let pname = p.cur_str.clone()
+                let pname = p_cur_private_name(p)
                 let psp = p.tok.span
                 p_advance(mut p)
                 cur = p.arena.alloc_expr(
@@ -781,9 +919,13 @@ priv fn try_parse_call_type_args(mut p: Parser, in_new: bool) -> Option<Vec<Type
 priv fn parse_call_args(mut p: Parser) -> Vec<CallArg> {
     let open = p.tok.span
     let _ = p_expect(mut p, .LParen)
+    if p_at(p, .RParen) {
+        p_advance(mut p)
+        return []
+    }
     let saved_in = p.ctx.in_allowed
     p.ctx.in_allowed = true
-    let args: Vec<CallArg> = []
+    let args: Vec<CallArg> = Vec.with_capacity<CallArg>(2)
     while !p_at(p, .RParen) && !p_at(p, .Eof) {
         if p_eat(mut p, .Dot3) {
             args.push(.Spread(parse_assignment_expr(mut p)))
@@ -813,27 +955,27 @@ priv fn parse_primary_expr(mut p: Parser) -> ExprId {
         .True => { p_advance(mut p); p.arena.alloc_expr(.BoolLit(true), sp) },
         .False => { p_advance(mut p); p.arena.alloc_expr(.BoolLit(false), sp) },
         .Number => {
-            let raw = p.cur_str.clone()
+            let raw = p_cur_raw(p)
             let val = p.cur_num
             p_advance(mut p)
             p.arena.alloc_expr(.NumLit { raw: move raw, value: val }, sp)
         },
         .BigInt => {
-            let raw = p.cur_str.clone()
+            let raw = p_cur_raw(p)
             p_advance(mut p)
             p.arena.alloc_expr(.BigIntLit(move raw), sp)
         },
         .Str => {
-            let val = p.cur_str.clone()
-            let raw = p.cur_extra.clone()
+            let val = p_cur_str_value(p)
+            let raw = p_cur_raw(p)
             p_advance(mut p)
             p.arena.alloc_expr(.StrLit { value: move val, raw: move raw }, sp)
         },
         .Slash | .SlashEq => {
             // Contextual regex re-lexing: `/` or `/=` in expression position starts a RegExp!
             p_re_lex_regex(mut p)
-            let pat = p.cur_str.clone()
-            let flags = p.cur_extra.clone()
+            let pat = p.lex.cur_str.clone()
+            let flags = p.lex.cur_extra.clone()
             let rsp = p.tok.span
             p_advance(mut p)
             p.arena.alloc_expr(.RegExpLit { pattern: move pat, flags: move flags }, rsp)
@@ -878,7 +1020,7 @@ priv fn parse_primary_expr(mut p: Parser) -> ExprId {
         .LAngle if p_is_jsx(p) => parse_jsx_element_or_fragment(mut p, false),
         .PrivateIdent => {
             // ES2022 `#priv in obj` ergonomic brand check!
-            let name = p.cur_str.clone()
+            let name = p_cur_private_name(p)
             p_advance(mut p)
             p.arena.alloc_expr(.Ident("#$name"), sp)
         },
@@ -899,23 +1041,20 @@ priv fn parse_primary_expr(mut p: Parser) -> ExprId {
 priv fn parse_template_literal(mut p: Parser, is_tagged: bool) -> ExprId {
     let start = p_start(p)
     if p_at(p, .NoSubstitutionTemplate) {
-        let raw = p.cur_extra.clone()
-        let cooked_ok = p.cur_cooked_ok
-        let cooked: Option<str> = if cooked_ok { .Some(p.cur_str.clone()) } else { .None }
+        let (raw, cooked, cooked_ok) = p_cur_template_parts(p)
         let sp = p.tok.span
         if !cooked_ok && !is_tagged {
             p_error(mut p, "invalid escape sequence in untagged template literal", sp)
         }
         p_advance(mut p)
-        let quasis: Vec<TemplateElem> = [TemplateElem { raw: move raw, cooked: move cooked, tail: true, span: sp }]
+        let quasis: Vec<TemplateElem> = Vec.with_capacity<TemplateElem>(1)
+        quasis.push(TemplateElem { raw: move raw, cooked: move cooked, tail: true, span: sp })
         return p.arena.alloc_expr(.TemplateLit { quasis: move quasis, expressions: [] }, sp)
     }
 
-    let quasis: Vec<TemplateElem> = []
-    let expressions: Vec<ExprId> = []
-    let raw0 = p.cur_extra.clone()
-    let cooked0_ok = p.cur_cooked_ok
-    let cooked0: Option<str> = if cooked0_ok { .Some(p.cur_str.clone()) } else { .None }
+    let quasis: Vec<TemplateElem> = Vec.with_capacity<TemplateElem>(3)
+    let expressions: Vec<ExprId> = Vec.with_capacity<ExprId>(2)
+    let (raw0, cooked0, cooked0_ok) = p_cur_template_parts(p)
     let sp0 = p.tok.span
     if !cooked0_ok && !is_tagged {
         p_error(mut p, "invalid escape sequence in untagged template literal", sp0)
@@ -936,9 +1075,7 @@ priv fn parse_template_literal(mut p: Parser, is_tagged: bool) -> ExprId {
         }
         p_re_lex_template_tail(mut p)
         let is_tail = p_at(p, .TemplateTail)
-        let raw = p.cur_extra.clone()
-        let cooked_ok = p.cur_cooked_ok
-        let cooked: Option<str> = if cooked_ok { .Some(p.cur_str.clone()) } else { .None }
+        let (raw, cooked, cooked_ok) = p_cur_template_parts(p)
         let qsp = p.tok.span
         if !cooked_ok && !is_tagged {
             p_error(mut p, "invalid escape sequence in untagged template literal", qsp)
@@ -1161,6 +1298,7 @@ priv fn expr_to_assign_pat(mut p: Parser, expr_id: ExprId) -> PatId {
 // Operator Mapping Helpers
 // ---------------------------------------------------------------------------
 
+@inline
 priv fn token_to_binary_op(kind: TokenKind) -> BinaryOp {
     match kind {
         .Eq2 => .Eq2,
@@ -1188,6 +1326,7 @@ priv fn token_to_binary_op(kind: TokenKind) -> BinaryOp {
     }
 }
 
+@inline
 priv fn token_to_assign_op(kind: TokenKind) -> AssignOp {
     match kind {
         .Eq => .Assign,

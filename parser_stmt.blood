@@ -9,7 +9,7 @@ namespace oxc_parser
 priv fn parse_program(mut p: Parser) -> Program {
     let start = p_start(p)
     let hashbang: Option<str> = if p_at(p, .Hashbang) {
-        let hb = p.cur_str.clone()
+        let hb = p_cur_hashbang(p)
         p_advance(mut p)
         .Some(move hb)
     } else {
@@ -17,7 +17,11 @@ priv fn parse_program(mut p: Parser) -> Program {
     }
 
     let directives: Vec<Directive> = []
-    let body: Vec<StmtId> = []
+    let body: Vec<StmtId> = if p.lex.len >= 512 {
+        Vec.with_capacity<StmtId>(p.lex.len / 215 + 8)
+    } else {
+        []
+    }
     let in_prologue = true
 
     while !p_at(p, .Eof) {
@@ -417,7 +421,7 @@ priv fn parse_var_stmt(mut p: Parser, start: u64, kind: VarKind, declare: bool) 
 priv fn parse_var_decls(mut p: Parser, kind: VarKind) -> Vec<VarDeclarator> {
     let _ = kind
     p_advance_keyword(mut p) // `var` / `let` / `const` / `using`
-    let decls: Vec<VarDeclarator> = []
+    let decls: Vec<VarDeclarator> = Vec.with_capacity<VarDeclarator>(1)
     while true {
         let dstart = p_start(p)
         let pat = parse_binding_pat(mut p, true)
@@ -888,7 +892,11 @@ priv fn attach_type_ann_to_pat(mut arena: AstArena, pid: PatId, ta: TypeId) {
 priv fn parse_formal_params(mut p: Parser, allow_defaults: bool) -> Vec<ParamId> {
     let open = p.tok.span
     let _ = p_expect(mut p, .LParen)
-    let params: Vec<ParamId> = []
+    if p_at(p, .RParen) {
+        p_advance(mut p)
+        return []
+    }
+    let params: Vec<ParamId> = Vec.with_capacity<ParamId>(2)
     while !p_at(p, .RParen) && !p_at(p, .Eof) {
         let pstart = p_start(p)
         let decorators: Vec<ExprId> = if p_at(p, .At) {
@@ -901,7 +909,7 @@ priv fn parse_formal_params(mut p: Parser, allow_defaults: bool) -> Vec<ParamId>
         let accessibility: Option<Accessibility> = .None
         let is_readonly = false
         let is_override = false
-        if p_is_ts(p) {
+        if p_is_ts(p) && p.tok.kind is .Public | .Private | .Protected | .Readonly | .Override {
             while true {
                 if p_at(p, .Public) && accessibility is .None && !(p_peek_kind(mut p) is .Colon | .Comma | .RParen | .Eq | .Question) {
                     accessibility = .Some(.Public)
@@ -1196,19 +1204,28 @@ priv fn parse_class_elem(mut p: Parser) -> ClassElemId {
 
     while true {
         let k = p.tok.kind
-        let nk = p_peek_kind(mut p)
+        let maybe_mod = k is .Static | .Accessor
+            || (p_is_ts(p) && k is .Public | .Private | .Protected | .Readonly | .Abstract | .Override | .Declare)
+        if !maybe_mod {
+            break
+        }
+        let next = p_peek_token(mut p)
+        let nk = next.kind
         let is_prop_terminator = nk is .LParen | .Eq | .Colon | .Semicolon | .RBrace | .Question | .Bang | .LAngle
-        if k is .Static && !is_static && !is_prop_terminator {
+        if is_prop_terminator {
+            break
+        }
+        if k is .Static && !is_static {
             is_static = true
             p_advance(mut p)
             continue
         }
-        if k is .Accessor && !is_accessor && !is_prop_terminator && !p_peek_token(mut p).has_newline_before {
+        if k is .Accessor && !is_accessor && !next.has_newline_before {
             is_accessor = true
             p_advance(mut p)
             continue
         }
-        if p_is_ts(p) && !is_prop_terminator {
+        if p_is_ts(p) {
             if k is .Public && accessibility is .None {
                 accessibility = .Some(.Public)
                 p_advance(mut p)
@@ -1391,8 +1408,8 @@ priv fn parse_import_decl(mut p: Parser, start: u64, is_export_equals: bool) -> 
 
     // Side-effect import: `import "mod"`
     if p_at(p, .Str) {
-        let src = p.cur_str.clone()
-        let raw = p.cur_extra.clone()
+        let src = p_cur_str_value(p)
+        let raw = p_cur_raw(p)
         let ssp = p.tok.span
         p_advance(mut p)
         let attrs = parse_import_attributes(mut p)
@@ -1420,7 +1437,7 @@ priv fn parse_import_decl(mut p: Parser, start: u64, is_export_equals: bool) -> 
             let open = p.tok.span
             p_advance(mut p) // `(`
             let s = if p_at(p, .Str) {
-                let v = p.cur_str.clone()
+                let v = p_cur_str_value(p)
                 p_advance(mut p)
                 v
             } else {
@@ -1458,8 +1475,8 @@ priv fn parse_import_decl(mut p: Parser, start: u64, is_export_equals: bool) -> 
     let source_raw = ""
     let source_span = p.tok.span
     if p_at(p, .Str) {
-        source = p.cur_str.clone()
-        source_raw = p.cur_extra.clone()
+        source = p_cur_str_value(p)
+        source_raw = p_cur_raw(p)
         source_span = p.tok.span
         p_advance(mut p)
     } else {
@@ -1537,7 +1554,7 @@ priv fn parse_import_ns_or_named(mut p: Parser, mut specifiers: Vec<ImportSpec>)
 
 priv fn parse_module_export_name(mut p: Parser) -> Ident {
     if p_at(p, .Str) {
-        let val = p.cur_str.clone()
+        let val = p_cur_str_value(p)
         let sp = p.tok.span
         p_advance(mut p)
         return Ident { name: move val, span: sp }
@@ -1555,7 +1572,7 @@ priv fn parse_import_attributes(mut p: Parser) -> Vec<ImportAttr> {
             while !p_at(p, .RBrace) && !p_at(p, .Eof) {
                 let astart = p_start(p)
                 let key = if p_at(p, .Str) {
-                    let s = p.cur_str.clone()
+                    let s = p_cur_str_value(p)
                     p_advance(mut p)
                     s
                 } else {
@@ -1563,7 +1580,7 @@ priv fn parse_import_attributes(mut p: Parser) -> Vec<ImportAttr> {
                 }
                 let _ = p_expect(mut p, .Colon)
                 let val = if p_at(p, .Str) {
-                    let s = p.cur_str.clone()
+                    let s = p_cur_str_value(p)
                     p_advance(mut p)
                     s
                 } else {
@@ -1654,7 +1671,7 @@ priv fn parse_export_decl(mut p: Parser, start: u64, move decorators: Vec<ExprId
         }
         let _ = p_expect(mut p, .From)
         let source = if p_at(p, .Str) {
-            let s = p.cur_str.clone()
+            let s = p_cur_str_value(p)
             p_advance(mut p)
             s
         } else {
@@ -1708,7 +1725,7 @@ priv fn parse_export_decl(mut p: Parser, start: u64, move decorators: Vec<ExprId
         let _ = p_expect_closing(mut p, .RBrace, open)
         let source: Option<str> = if p_eat(mut p, .From) {
             if p_at(p, .Str) {
-                let s = p.cur_str.clone()
+                let s = p_cur_str_value(p)
                 p_advance(mut p)
                 .Some(move s)
             } else {

@@ -1260,7 +1260,31 @@ pub fn AstArena.new() -> AstArena {
     }
 }
 
+/// Create an AST arena pre-sized proportionally to `source_len` and `source_type` to eliminate
+/// repeated vector doublings and peak RSS spikes on medium/large files.
+pub fn AstArena.with_capacity_for(source_len: u64, source_type: SourceType) -> AstArena {
+    if source_len < 512 {
+        return AstArena.new()
+    }
+    let is_ts = source_type.is_typescript()
+    let is_jsx = source_type.is_jsx()
+    AstArena {
+        exprs: Vec.with_capacity<Expr>(source_len / 18 + 32),
+        stmts: Vec.with_capacity<Stmt>(source_len / 58 + 16),
+        pats: Vec.with_capacity<Pat>(source_len / 75 + 16),
+        types: if is_ts { Vec.with_capacity<TsType>(source_len / 40 + 16) } else { [] },
+        params: Vec.with_capacity<Param>(source_len / 235 + 8),
+        type_params: if is_ts { Vec.with_capacity<TypeParam>(source_len / 1500 + 8) } else { [] },
+        obj_props: Vec.with_capacity<ObjProp>(source_len / 215 + 8),
+        class_elems: Vec.with_capacity<ClassElem>(source_len / 500 + 8),
+        ts_members: if is_ts { Vec.with_capacity<TsMember>(source_len / 190 + 8) } else { [] },
+        jsx_attrs: if is_jsx { Vec.with_capacity<JsxAttr>(source_len / 500 + 8) } else { [] },
+        jsx_children: if is_jsx { Vec.with_capacity<JsxChild>(source_len / 120 + 8) } else { [] },
+    }
+}
+
 /// Capture arena vector lengths before speculative parsing.
+@inline
 pub fn AstArena.checkpoint(a: AstArena) -> ArenaCheckpoint {
     ArenaCheckpoint {
         exprs: a.exprs.len(),
@@ -1278,6 +1302,7 @@ pub fn AstArena.checkpoint(a: AstArena) -> ArenaCheckpoint {
 }
 
 /// Rewind arena allocations back to a previous checkpoint.
+@inline
 pub fn AstArena.rewind(mut a: AstArena, cp: ArenaCheckpoint) {
     a.exprs.truncate(cp.exprs)
     a.stmts.truncate(cp.stmts)
@@ -1308,6 +1333,7 @@ pub fn AstArena.node_count(a: AstArena) -> u64 {
 }
 
 /// Allocate an expression node and return its typed `ExprId`.
+@inline
 pub fn AstArena.alloc_expr(mut a: AstArena, move kind: ExprKind, span: Span) -> ExprId {
     let id = a.exprs.len()
     a.exprs.push(Expr { kind: move kind, span })
@@ -1315,6 +1341,7 @@ pub fn AstArena.alloc_expr(mut a: AstArena, move kind: ExprKind, span: Span) -> 
 }
 
 /// Allocate a statement node and return its typed `StmtId`.
+@inline
 pub fn AstArena.alloc_stmt(mut a: AstArena, move kind: StmtKind, span: Span) -> StmtId {
     let id = a.stmts.len()
     a.stmts.push(Stmt { kind: move kind, span })
@@ -1322,6 +1349,7 @@ pub fn AstArena.alloc_stmt(mut a: AstArena, move kind: StmtKind, span: Span) -> 
 }
 
 /// Allocate a pattern node and return its typed `PatId`.
+@inline
 pub fn AstArena.alloc_pat(mut a: AstArena, move kind: PatKind, span: Span) -> PatId {
     let id = a.pats.len()
     a.pats.push(Pat { kind: move kind, span })
@@ -1329,6 +1357,7 @@ pub fn AstArena.alloc_pat(mut a: AstArena, move kind: PatKind, span: Span) -> Pa
 }
 
 /// Allocate a TypeScript type node and return its typed `TypeId`.
+@inline
 pub fn AstArena.alloc_type(mut a: AstArena, move kind: TsTypeKind, span: Span) -> TypeId {
     let id = a.types.len()
     a.types.push(TsType { kind: move kind, span })
@@ -1336,6 +1365,7 @@ pub fn AstArena.alloc_type(mut a: AstArena, move kind: TsTypeKind, span: Span) -
 }
 
 /// Allocate a formal parameter node and return its typed `ParamId`.
+@inline
 pub fn AstArena.alloc_param(mut a: AstArena, move p: Param) -> ParamId {
     let id = a.params.len()
     a.params.push(move p)
@@ -1343,6 +1373,7 @@ pub fn AstArena.alloc_param(mut a: AstArena, move p: Param) -> ParamId {
 }
 
 /// Allocate a TypeScript type parameter node and return its typed `TypeParamId`.
+@inline
 pub fn AstArena.alloc_type_param(mut a: AstArena, move tp: TypeParam) -> TypeParamId {
     let id = a.type_params.len()
     a.type_params.push(move tp)
@@ -1350,6 +1381,7 @@ pub fn AstArena.alloc_type_param(mut a: AstArena, move tp: TypeParam) -> TypePar
 }
 
 /// Allocate an object property node and return its typed `ObjPropId`.
+@inline
 pub fn AstArena.alloc_obj_prop(mut a: AstArena, move kind: ObjPropKind, span: Span) -> ObjPropId {
     let id = a.obj_props.len()
     a.obj_props.push(ObjProp { kind: move kind, span })
@@ -1357,6 +1389,7 @@ pub fn AstArena.alloc_obj_prop(mut a: AstArena, move kind: ObjPropKind, span: Sp
 }
 
 /// Allocate a class element node and return its typed `ClassElemId`.
+@inline
 pub fn AstArena.alloc_class_elem(mut a: AstArena, move kind: ClassElemKind, span: Span) -> ClassElemId {
     let id = a.class_elems.len()
     a.class_elems.push(ClassElem { kind: move kind, span })
@@ -1364,6 +1397,7 @@ pub fn AstArena.alloc_class_elem(mut a: AstArena, move kind: ClassElemKind, span
 }
 
 /// Allocate a TypeScript member node and return its typed `TsMemberId`.
+@inline
 pub fn AstArena.alloc_ts_member(mut a: AstArena, move kind: TsMemberKind, span: Span) -> TsMemberId {
     let id = a.ts_members.len()
     a.ts_members.push(TsMember { kind: move kind, span })
@@ -1371,6 +1405,7 @@ pub fn AstArena.alloc_ts_member(mut a: AstArena, move kind: TsMemberKind, span: 
 }
 
 /// Allocate a JSX attribute node and return its typed `JsxAttrId`.
+@inline
 pub fn AstArena.alloc_jsx_attr(mut a: AstArena, move kind: JsxAttrKind, span: Span) -> JsxAttrId {
     let id = a.jsx_attrs.len()
     a.jsx_attrs.push(JsxAttr { kind: move kind, span })
@@ -1378,6 +1413,7 @@ pub fn AstArena.alloc_jsx_attr(mut a: AstArena, move kind: JsxAttrKind, span: Sp
 }
 
 /// Allocate a JSX child node and return its typed `JsxChildId`.
+@inline
 pub fn AstArena.alloc_jsx_child(mut a: AstArena, move kind: JsxChildKind, span: Span) -> JsxChildId {
     let id = a.jsx_children.len()
     a.jsx_children.push(JsxChild { kind: move kind, span })
@@ -1385,21 +1421,25 @@ pub fn AstArena.alloc_jsx_child(mut a: AstArena, move kind: JsxChildKind, span: 
 }
 
 /// Borrow an expression node from the arena by ID.
+@inline
 pub fn AstArena.expr(a: AstArena, id: ExprId) -> view Expr {
     a.exprs[id.id]
 }
 
 /// Borrow a statement node from the arena by ID.
+@inline
 pub fn AstArena.stmt(a: AstArena, id: StmtId) -> view Stmt {
     a.stmts[id.id]
 }
 
 /// Borrow a pattern node from the arena by ID.
+@inline
 pub fn AstArena.pat(a: AstArena, id: PatId) -> view Pat {
     a.pats[id.id]
 }
 
 /// Borrow a TypeScript type node from the arena by ID.
+@inline
 pub fn AstArena.ts_type(a: AstArena, id: TypeId) -> view TsType {
     a.types[id.id]
 }

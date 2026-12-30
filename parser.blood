@@ -1,5 +1,6 @@
 /// Core recursive-descent + Pratt parser state, context flags, checkpoints,
-/// ASI (Automatic Semicolon Insertion), error recovery, and public `parse` entrypoints.
+/// 1-token lookahead cache, ASI (Automatic Semicolon Insertion), error recovery,
+/// and public `parse` entrypoints.
 namespace oxc_parser
 
 /// Maximum nesting depth before emitting a recursion diagnostic to protect the stack.
@@ -31,6 +32,7 @@ priv fn default_context(st: SourceType) -> ParserContext {
 }
 
 /// Complete parser snapshot for lossless speculative backtracking (arrows, TS generics, TSX).
+/// Only copies decoded `str` payloads when `tok.escaped` is true (zero heap copies on normal tokens).
 priv struct ParserCheckpoint {
     pub lex_cp: LexerCheckpoint
     pub arena_cp: ArenaCheckpoint
@@ -55,20 +57,23 @@ pub struct ParseResult {
 }
 
 /// True when parsing completed without any diagnostic errors.
+@inline
 pub fn ParseResult.is_ok(r: ParseResult) -> bool {
     r.errors.len() == 0
 }
 
-/// Mutable parser engine driving the pull lexer and building into an `AstArena`.
+/// Mutable parser engine driving the pull lexer with a 1-token lookahead cache and
+/// pre-sized `AstArena`.
 priv struct Parser {
     pub lex: Lexer
     pub arena: AstArena
     pub source_type: SourceType
     pub tok: Token
-    pub cur_str: str
-    pub cur_extra: str
-    pub cur_cooked_ok: bool
     pub cur_num: f64
+    pub has_peek: bool
+    pub peek_tok: Token
+    pub peek_pos: u64
+    pub peek_num: f64
     pub prev_end: u64
     pub errors: Vec<Diagnostic>
     pub ctx: ParserContext
@@ -77,40 +82,44 @@ priv struct Parser {
 
 /// Parse JavaScript, TypeScript, JSX, TSX, or `.d.ts` source text into a typed arena AST.
 pub fn parse(source: str, source_type: SourceType) -> ParseResult {
+    let src_len = source.len()
     let lex = Lexer.new(source, source_type)
-    let first = lex.next_token()
-    let c_str = lex.cur_str.clone()
-    let c_extra = lex.cur_extra.clone()
-    let c_ok = lex.cur_cooked_ok
+    let first = next_token_lazy(mut lex)
     let c_num = lex.cur_num
     let p = Parser {
         lex: move lex,
-        arena: AstArena.new(),
+        arena: AstArena.with_capacity_for(src_len, source_type),
         source_type,
         tok: first,
-        cur_str: move c_str,
-        cur_extra: move c_extra,
-        cur_cooked_ok: c_ok,
         cur_num: c_num,
+        has_peek: false,
+        peek_tok: first,
+        peek_pos: 0,
+        peek_num: 0.0,
         prev_end: 0,
         errors: [],
         ctx: default_context(source_type),
         depth: 0,
     }
     let program = parse_program(mut p)
-    // Merge lexer diagnostics followed by parser diagnostics, ordered by span start.
-    let all_errors: Vec<Diagnostic> = []
-    for err in p.lex.errors {
-        all_errors.push(err.clone())
+    let all_errors: Vec<Diagnostic> = if p.lex.errors.is_empty() {
+        move p.errors
+    } else if p.errors.is_empty() {
+        move p.lex.errors
+    } else {
+        let merged: Vec<Diagnostic> = Vec.with_capacity<Diagnostic>(p.lex.errors.len() + p.errors.len())
+        for err in move p.lex.errors {
+            merged.push(move err)
+        }
+        for err in move p.errors {
+            merged.push(move err)
+        }
+        merged
     }
-    for err in p.errors {
-        all_errors.push(err.clone())
-    }
-    let comments = p.lex.comments
     ParseResult {
         program: move program,
         arena: move p.arena,
-        comments: move comments,
+        comments: move p.lex.comments,
         errors: move all_errors,
     }
 }
@@ -121,25 +130,18 @@ pub fn parse_path(source: str, path: str) -> ParseResult {
 }
 
 // ---------------------------------------------------------------------------
-// Cursor, Sync & Checkpoint Primitives
+// Cursor, Lazy Payload Accessors, Lookahead Cache & Checkpoints
 // ---------------------------------------------------------------------------
 
-priv fn sync_cur_payload(mut p: Parser, tok: Token) {
-    p.tok = tok
-    p.cur_str = p.lex.cur_str.clone()
-    p.cur_extra = p.lex.cur_extra.clone()
-    p.cur_cooked_ok = p.lex.cur_cooked_ok
-    p.cur_num = p.lex.cur_num
-}
-
 priv fn p_checkpoint(p: Parser) -> ParserCheckpoint {
+    let escaped = p.tok.escaped
     ParserCheckpoint {
         lex_cp: p.lex.checkpoint(),
         arena_cp: p.arena.checkpoint(),
         tok: p.tok,
-        cur_str: p.cur_str.clone(),
-        cur_extra: p.cur_extra.clone(),
-        cur_cooked_ok: p.cur_cooked_ok,
+        cur_str: if escaped { p.lex.cur_str.clone() } else { "" },
+        cur_extra: if escaped { p.lex.cur_extra.clone() } else { "" },
+        cur_cooked_ok: if escaped { p.lex.cur_cooked_ok } else { true },
         cur_num: p.cur_num,
         prev_end: p.prev_end,
         errors_len: p.errors.len(),
@@ -152,46 +154,115 @@ priv fn p_rewind(mut p: Parser, cp: ParserCheckpoint) {
     p.lex.rewind(cp.lex_cp)
     p.arena.rewind(cp.arena_cp)
     p.tok = cp.tok
-    p.cur_str = cp.cur_str.clone()
-    p.cur_extra = cp.cur_extra.clone()
-    p.cur_cooked_ok = cp.cur_cooked_ok
+    if cp.tok.escaped {
+        p.lex.cur_str = cp.cur_str.clone()
+        p.lex.cur_extra = cp.cur_extra.clone()
+        p.lex.cur_cooked_ok = cp.cur_cooked_ok
+    }
     p.cur_num = cp.cur_num
+    p.has_peek = false
     p.prev_end = cp.prev_end
     p.errors.truncate(cp.errors_len)
     p.ctx = cp.ctx
     p.depth = cp.depth
 }
 
+@inline
 priv fn p_kind(p: Parser) -> TokenKind {
     p.tok.kind
 }
 
+@inline
 priv fn p_at(p: Parser, kind: TokenKind) -> bool {
     p.tok.kind == kind
 }
 
+@inline
 priv fn p_start(p: Parser) -> u64 {
     p.tok.span.start
 }
 
+@inline
 priv fn p_end_span(p: Parser, start: u64) -> Span {
     let end = if p.prev_end >= start { p.prev_end } else { start }
     Span.new(start, end)
 }
 
+/// Extract owned source text for the current identifier/keyword/private-ident/literal token.
+@inline
 priv fn p_cur_text(p: Parser) -> str {
-    if p.tok.escaped || p.tok.kind is .Str | .RegExp | .JsxText | .PrivateIdent {
-        return p.cur_str.clone()
+    if p.tok.escaped {
+        return p.lex.cur_str.clone()
     }
-    p.tok.span.source_text(p.lex.source).clone()
+    p.lex.source[p.tok.span.start..p.tok.span.end].clone()
 }
 
+/// Extract raw source text covered by `p.tok.span`.
+@inline
+priv fn p_cur_raw(p: Parser) -> str {
+    p.lex.source[p.tok.span.start..p.tok.span.end].clone()
+}
+
+/// Extract decoded string literal value (zero-copy slice from `source` when unescaped).
+@inline
+priv fn p_cur_str_value(p: Parser) -> str {
+    if p.tok.escaped {
+        return p.lex.cur_str.clone()
+    }
+    p.lex.source[(p.tok.span.start + 1)..(p.tok.span.end - 1)].clone()
+}
+
+/// Extract private identifier name without leading `#`.
+@inline
+priv fn p_cur_private_name(p: Parser) -> str {
+    if p.tok.escaped {
+        return p.lex.cur_str.clone()
+    }
+    p.lex.source[(p.tok.span.start + 1)..p.tok.span.end].clone()
+}
+
+/// Extract hashbang text without leading `#!`.
+@inline
+priv fn p_cur_hashbang(p: Parser) -> str {
+    p.lex.source[2..p.tok.span.end].clone()
+}
+
+/// Extract `(raw, cooked, cooked_ok)` for the current template quasi token.
+@inline
+priv fn p_cur_template_parts(p: Parser) -> (str, Option<str>, bool) {
+    if p.tok.escaped {
+        let raw = p.lex.cur_extra.clone()
+        let ok = p.lex.cur_cooked_ok
+        let cooked: Option<str> = if ok { .Some(p.lex.cur_str.clone()) } else { .None }
+        return (move raw, move cooked, ok)
+    }
+    let sp = p.tok.span
+    let inner_start = sp.start + 1
+    let inner_end = if p.tok.kind is .TemplateHead | .TemplateMiddle {
+        sp.end - 2
+    } else {
+        sp.end - 1
+    }
+    let raw = p.lex.source[inner_start..inner_end].clone()
+    let cooked = raw.clone()
+    (move raw, .Some(move cooked), true)
+}
+
+@inline
 priv fn p_advance(mut p: Parser) {
     p.prev_end = p.tok.span.end
-    let next = p.lex.next_token()
-    sync_cur_payload(mut p, next)
+    if p.has_peek {
+        p.has_peek = false
+        p.tok = p.peek_tok
+        p.lex.pos = p.peek_pos
+        p.cur_num = p.peek_num
+        return
+    }
+    p.tok = next_token_lazy(mut p.lex)
+    p.cur_num = p.lex.cur_num
 }
 
+@inline
 priv fn p_advance_keyword(mut p: Parser) {
     if p.tok.escaped && (p.tok.kind.is_reserved_keyword() || p.tok.kind.is_contextual_keyword()) {
         p_error(mut p, "keyword cannot contain unicode escape sequences", p.tok.span)
@@ -199,6 +270,7 @@ priv fn p_advance_keyword(mut p: Parser) {
     p_advance(mut p)
 }
 
+@inline
 priv fn p_eat(mut p: Parser, kind: TokenKind) -> bool {
     if p.tok.kind == kind {
         p_advance_keyword(mut p)
@@ -207,6 +279,7 @@ priv fn p_eat(mut p: Parser, kind: TokenKind) -> bool {
     false
 }
 
+@inline
 priv fn p_expect(mut p: Parser, kind: TokenKind) -> bool {
     if p.tok.kind == kind {
         p_advance_keyword(mut p)
@@ -218,6 +291,7 @@ priv fn p_expect(mut p: Parser, kind: TokenKind) -> bool {
     false
 }
 
+@inline
 priv fn p_expect_closing(mut p: Parser, kind: TokenKind, open_span: Span) -> bool {
     if p.tok.kind == kind {
         p_advance(mut p)
@@ -234,28 +308,44 @@ priv fn p_expect_closing(mut p: Parser, kind: TokenKind, open_span: Span) -> boo
     false
 }
 
-priv fn p_peek_kind(mut p: Parser) -> TokenKind {
-    let cp = p.lex.checkpoint()
-    let saved_str = p.lex.cur_str.clone()
-    let saved_extra = p.lex.cur_extra.clone()
-    let saved_ok = p.lex.cur_cooked_ok
-    let saved_num = p.lex.cur_num
-    let next = p.lex.next_token()
-    p.lex.rewind(cp)
-    p.lex.cur_str = move saved_str
-    p.lex.cur_extra = move saved_extra
-    p.lex.cur_cooked_ok = saved_ok
-    p.lex.cur_num = saved_num
-    next.kind
-}
-
+/// Peek the next token using a 1-token lookahead cache so the following `p_advance` promotes it
+/// in O(1) without re-lexing, cloning strings, or calling `Lexer.rewind` on the common path.
 priv fn p_peek_token(mut p: Parser) -> Token {
+    if p.has_peek {
+        return p.peek_tok
+    }
+    if !p.tok.escaped {
+        let saved_pos = p.lex.pos
+        let saved_comments = p.lex.comments.len()
+        let saved_errors = p.lex.errors.len()
+        let saved_hb = p.lex.hashbang_checked
+        let next = next_token_lazy(mut p.lex)
+        let after_pos = p.lex.pos
+        let after_num = p.lex.cur_num
+        p.lex.pos = saved_pos
+        if !next.escaped
+            && p.lex.comments.len() == saved_comments
+            && p.lex.errors.len() == saved_errors
+            && p.lex.hashbang_checked == saved_hb
+        {
+            p.has_peek = true
+            p.peek_tok = next
+            p.peek_pos = after_pos
+            p.peek_num = after_num
+        } else {
+            p.lex.comments.truncate(saved_comments)
+            p.lex.errors.truncate(saved_errors)
+            p.lex.hashbang_checked = saved_hb
+        }
+        return next
+    }
+    // Slow path: preserve escaped payload of current token across peek.
     let cp = p.lex.checkpoint()
     let saved_str = p.lex.cur_str.clone()
     let saved_extra = p.lex.cur_extra.clone()
     let saved_ok = p.lex.cur_cooked_ok
     let saved_num = p.lex.cur_num
-    let next = p.lex.next_token()
+    let next = next_token_lazy(mut p.lex)
     p.lex.rewind(cp)
     p.lex.cur_str = move saved_str
     p.lex.cur_extra = move saved_extra
@@ -264,61 +354,74 @@ priv fn p_peek_token(mut p: Parser) -> Token {
     next
 }
 
+@inline
+priv fn p_peek_kind(mut p: Parser) -> TokenKind {
+    p_peek_token(mut p).kind
+}
+
 // ---------------------------------------------------------------------------
 // Contextual Re-Lexing Bridges
 // ---------------------------------------------------------------------------
 
 priv fn p_re_lex_regex(mut p: Parser) {
-    let tok = p.lex.re_lex_regex(p.tok)
-    sync_cur_payload(mut p, tok)
+    p.has_peek = false
+    p.tok = p.lex.re_lex_regex(p.tok)
 }
 
 priv fn p_re_lex_template_tail(mut p: Parser) {
     if p.tok.kind is .RBrace {
-        let tok = p.lex.re_lex_template_tail(p.tok)
-        sync_cur_payload(mut p, tok)
+        p.has_peek = false
+        p.tok = re_lex_template_tail_lazy(mut p.lex, p.tok)
     }
 }
 
+@inline
 priv fn p_re_lex_right_angle(mut p: Parser) {
     if p.tok.kind is .ShiftRight | .ShiftRight3 | .GtEq | .ShiftRightEq | .ShiftRight3Eq {
-        let tok = p.lex.re_lex_right_angle(p.tok)
-        p.tok = tok
+        p.has_peek = false
+        p.tok = p.lex.re_lex_right_angle(p.tok)
     }
 }
 
+@inline
 priv fn p_re_lex_left_angle(mut p: Parser) {
     if p.tok.kind is .ShiftLeft | .ShiftLeftEq {
-        let tok = p.lex.re_lex_left_angle(p.tok)
-        p.tok = tok
+        p.has_peek = false
+        p.tok = p.lex.re_lex_left_angle(p.tok)
     }
 }
 
 priv fn p_advance_jsx_child(mut p: Parser) {
+    p.has_peek = false
     p.prev_end = p.tok.span.end
-    let next = p.lex.next_jsx_child()
-    sync_cur_payload(mut p, next)
+    p.tok = next_jsx_child_lazy(mut p.lex)
 }
 
 priv fn p_advance_jsx_attr_value(mut p: Parser) {
+    p.has_peek = false
     p.prev_end = p.tok.span.end
-    let next = p.lex.next_jsx_attr_value()
-    sync_cur_payload(mut p, next)
+    p.tok = next_jsx_attr_value_lazy(mut p.lex)
+    p.cur_num = p.lex.cur_num
 }
 
 priv fn p_continue_jsx_ident(mut p: Parser) {
-    let next = p.lex.continue_jsx_ident(p.tok)
-    sync_cur_payload(mut p, next)
+    let bytes: [u8] = p.lex.source
+    if p.lex.pos < bytes.len && bytes[p.lex.pos] == '-' {
+        p.has_peek = false
+        p.tok = continue_jsx_ident_lazy(mut p.lex, p.tok)
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Automatic Semicolon Insertion (ECMA-262 §12.9)
 // ---------------------------------------------------------------------------
 
+@inline
 priv fn p_can_insert_semicolon(p: Parser) -> bool {
     p.tok.kind is .Semicolon | .RBrace | .Eof || p.tok.has_newline_before
 }
 
+@inline
 priv fn p_asi(mut p: Parser) {
     if p_eat(mut p, .Semicolon) {
         return
@@ -334,14 +437,17 @@ priv fn p_asi(mut p: Parser) {
 // Diagnostics & Error Recovery
 // ---------------------------------------------------------------------------
 
+@cold
 priv fn p_error(mut p: Parser, msg: str, span: Span) {
     p.errors.push(Diagnostic.error(msg, span))
 }
 
+@cold
 priv fn p_error_help(mut p: Parser, msg: str, span: Span, help: str) {
     p.errors.push(Diagnostic.error_with_help(msg, span, help))
 }
 
+@inline
 priv fn p_enter_depth(mut p: Parser) -> bool {
     if p.depth >= MAX_PARSE_DEPTH {
         p_error(mut p, "maximum parser nesting depth exceeded", p.tok.span)
@@ -351,6 +457,7 @@ priv fn p_enter_depth(mut p: Parser) -> bool {
     true
 }
 
+@inline
 priv fn p_leave_depth(mut p: Parser) {
     if p.depth > 0 {
         p.depth -= 1
@@ -359,7 +466,6 @@ priv fn p_leave_depth(mut p: Parser) {
 
 /// Advance tokens during error recovery until a safe statement boundary is reached.
 priv fn p_recover_stmt(mut p: Parser, start_pos: u64) {
-    // Guarantee at least one token consumed if stuck at the exact starting position.
     if p.tok.span.start == start_pos && !(p.tok.kind is .Eof | .RBrace) {
         p_advance(mut p)
     }
@@ -384,14 +490,17 @@ priv fn p_recover_stmt(mut p: Parser, start_pos: u64) {
 // Common Identifier & Property Key Helpers
 // ---------------------------------------------------------------------------
 
+@inline
 priv fn p_is_ts(p: Parser) -> bool {
     p.source_type.is_typescript()
 }
 
+@inline
 priv fn p_is_jsx(p: Parser) -> bool {
     p.source_type.is_jsx()
 }
 
+@inline
 priv fn p_parse_ident_name(mut p: Parser) -> Ident {
     let sp = p.tok.span
     if p.tok.kind.is_identifier_name() {
@@ -404,6 +513,7 @@ priv fn p_parse_ident_name(mut p: Parser) -> Ident {
     Ident { name: "", span: sp }
 }
 
+@inline
 priv fn p_parse_binding_ident(mut p: Parser) -> Ident {
     let sp = p.tok.span
     if p.tok.kind.is_binding_identifier() {
@@ -429,19 +539,19 @@ priv fn p_parse_prop_key(mut p: Parser) -> PropKey {
             .Computed(expr)
         },
         .Str => {
-            let val = p.cur_str.clone()
-            let raw = p.cur_extra.clone()
+            let val = p_cur_str_value(p)
+            let raw = p_cur_raw(p)
             p_advance(mut p)
             .Str { value: move val, raw: move raw, span: sp }
         },
         .Number => {
-            let raw = p.cur_str.clone()
+            let raw = p_cur_raw(p)
             let val = p.cur_num
             p_advance(mut p)
             .Num { raw: move raw, value: val, span: sp }
         },
         .PrivateIdent => {
-            let name = p.cur_str.clone()
+            let name = p_cur_private_name(p)
             p_advance(mut p)
             .PrivateIdent(Ident { name: move name, span: sp })
         },

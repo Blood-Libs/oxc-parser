@@ -6,7 +6,7 @@ namespace oxc_parser
 /// Parse a JSX element (`<Tag>...</Tag>`, `<Tag />`) or JSX fragment (`<>...</>`).
 /// In `.tsx`, disambiguates generic arrow functions (`<T,>(x: T) => x`, `<T extends U>(x: T) => x`).
 priv fn parse_jsx_or_generic_arrow(mut p: Parser) -> ExprId {
-    if p_is_ts(p) && p_at(p, .LAngle) {
+    if p_is_ts(p) && p_at(p, .LAngle) && looks_like_tsx_generic_arrow_fast(p) {
         let cp = p_checkpoint(p)
         if looks_like_tsx_generic_arrow(mut p) {
             p_rewind(mut p, cp)
@@ -20,6 +20,79 @@ priv fn parse_jsx_or_generic_arrow(mut p: Parser) -> ExprId {
         }
     }
     parse_jsx_element_or_fragment(mut p, false)
+}
+
+/// Zero-checkpoint byte pre-filter rejecting ordinary JSX tags (`<>`, `<div ...>`, `<Foo>`)
+/// in O(1) before falling back to full lookahead on `<T,>`, `<T extends ...>`, `<T = ...>`, `<const T...>`.
+priv fn looks_like_tsx_generic_arrow_fast(p: Parser) -> bool {
+    let bytes: [u8] = p.lex.source
+    let n = bytes.len
+    let pos = p.tok.span.end
+    while pos < n {
+        let b = bytes[pos]
+        if b < 128u8 && (ASCII_CLASS[b.to_u64()] & (CLS_WS | CLS_NL)) != 0u8 {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if pos >= n {
+        return false
+    }
+    let b0 = bytes[pos]
+    if b0 == '>' {
+        return false
+    }
+    if b0 == '/' || b0 == '\\' || b0 >= 128u8 {
+        return true
+    }
+    if (ASCII_CLASS[b0.to_u64()] & CLS_ID_START) == 0u8 {
+        return false
+    }
+    let id_start = pos
+    pos += 1
+    while pos < n && (ASCII_CLASS[bytes[pos].to_u64()] & CLS_ID_CONT) != 0u8 {
+        pos += 1
+    }
+    let id_len = pos - id_start
+    if pos < n && bytes[pos] == '-' {
+        return false
+    }
+    if id_len == 5
+        && bytes[id_start] == 'c'
+        && bytes[id_start + 1] == 'o'
+        && bytes[id_start + 2] == 'n'
+        && bytes[id_start + 3] == 's'
+        && bytes[id_start + 4] == 't'
+    {
+        return true
+    }
+    while pos < n && (ASCII_CLASS[bytes[pos].to_u64()] & (CLS_WS | CLS_NL)) != 0u8 {
+        pos += 1
+    }
+    if pos >= n {
+        return false
+    }
+    let nb = bytes[pos]
+    if nb == ',' || nb == '=' || nb == '/' || nb == '\\' || nb >= 128u8 {
+        return true
+    }
+    if nb == 'e'
+        && pos + 7 <= n
+        && bytes[pos + 1] == 'x'
+        && bytes[pos + 2] == 't'
+        && bytes[pos + 3] == 'e'
+        && bytes[pos + 4] == 'n'
+        && bytes[pos + 5] == 'd'
+        && bytes[pos + 6] == 's'
+    {
+        if pos + 7 == n {
+            return true
+        }
+        let after = bytes[pos + 7]
+        return (ASCII_CLASS[after.to_u64()] & CLS_ID_CONT) == 0u8
+    }
+    false
 }
 
 /// Fast lookahead checking if `<...` in `.tsx` can start a generic arrow function
@@ -161,20 +234,27 @@ priv fn parse_jsx_element_or_fragment(mut p: Parser, in_child: bool) -> ExprId {
     }
 
     let open_span = p_end_span(p, start)
-    let opening = JsxOpening {
-        name: name.clone(),
-        type_args: move type_args,
-        attrs: move attrs,
-        self_closing,
-        span: open_span,
-    }
-
     if self_closing {
+        let opening = JsxOpening {
+            name: move name,
+            type_args: move type_args,
+            attrs: move attrs,
+            self_closing: true,
+            span: open_span,
+        }
         p_leave_depth(mut p)
         return p.arena.alloc_expr(
             .JsxElement { opening: move opening, children: [], closing: .None },
             open_span,
         )
+    }
+
+    let opening = JsxOpening {
+        name: name.clone(),
+        type_args: move type_args,
+        attrs: move attrs,
+        self_closing: false,
+        span: open_span,
     }
 
     let children = parse_jsx_children(mut p)
@@ -293,8 +373,8 @@ priv fn parse_jsx_attr_name(mut p: Parser) -> JsxName {
 priv fn parse_jsx_attr_value(mut p: Parser) -> JsxAttrValue {
     let start = p_start(p)
     if p_at(p, .Str) {
-        let val = p.cur_str.clone()
-        let raw = p.cur_extra.clone()
+        let val = p_cur_str_value(p)
+        let raw = p_cur_raw(p)
         let sp = p.tok.span
         p_advance(mut p)
         return .Str { value: move val, raw: move raw, span: sp }
@@ -322,8 +402,8 @@ priv fn parse_jsx_children(mut p: Parser) -> Vec<JsxChildId> {
     let children: Vec<JsxChildId> = []
     while !p_at(p, .Eof) {
         if p_at(p, .JsxText) {
-            let val = p.cur_str.clone()
-            let raw = p.cur_extra.clone()
+            let raw = p_cur_raw(p)
+            let val = if p.tok.escaped { p.lex.cur_str.clone() } else { raw.clone() }
             let sp = p.tok.span
             p_advance_jsx_child(mut p)
             children.push(p.arena.alloc_jsx_child(.Text { value: move val, raw: move raw }, sp))
@@ -363,12 +443,15 @@ priv fn parse_jsx_children(mut p: Parser) -> Vec<JsxChildId> {
                 children.push(p.arena.alloc_jsx_child(.Expr(.Some(expr)), csp))
             }
         } else if p_at(p, .LAngle) {
-            // Check if this is a closing tag `</` by peeking the next byte in source
+            // Fast check for closing tag `</` before falling back to full token peek
+            let bytes: [u8] = p.lex.source
             let next_pos = p.tok.span.end
+            if next_pos < bytes.len && bytes[next_pos] == '/' {
+                break
+            }
             let saved_cp = p.lex.checkpoint()
-            let peek = p.lex.next_token()
+            let peek = next_token_lazy(mut p.lex)
             p.lex.rewind(saved_cp)
-            let _ = next_pos
             if peek.kind is .Slash {
                 break
             }

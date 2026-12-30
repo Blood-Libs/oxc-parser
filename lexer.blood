@@ -1,6 +1,47 @@
 /// Pull-based ECMAScript 2024 + TypeScript + JSX lexer with contextual re-lexing
-/// (regex vs division, nested template continuations, JSX text/attributes, TS `>>` splitting).
+/// (regex vs division, nested template continuations, JSX text/attributes, TS `>>` splitting),
+/// O(1) `ASCII_CLASS` table dispatch, direct `[u8]` byte scanning, and zero-clone lazy token payloads.
 namespace oxc_parser
+
+// ---------------------------------------------------------------------------
+// O(1) Static ASCII Classification Table
+// ---------------------------------------------------------------------------
+
+priv const CLS_WS: u8 = 1u8
+priv const CLS_NL: u8 = 2u8
+priv const CLS_ID_START: u8 = 4u8
+priv const CLS_ID_CONT: u8 = 8u8
+priv const CLS_DIGIT: u8 = 16u8
+priv const CLS_HEX: u8 = 32u8
+priv const CLS_NON_ASCII: u8 = 64u8
+priv const CLS_PUNCT1: u8 = 128u8
+
+/// Static 256-byte lookup table classifying every UTF-8 byte in O(1) without range checks:
+/// - `1`   = horizontal whitespace (`\t`, `\v`, `\f`, `' '`)
+/// - `2`   = line terminator (`\n`, `\r`)
+/// - `12`  = identifier start + continue (`$`, `_`, `G..Z`, `g..z`)
+/// - `44`  = identifier start + continue + hex digit (`A..F`, `a..f`)
+/// - `56`  = identifier continue + decimal digit + hex digit (`0..9`)
+/// - `64`  = non-ASCII byte (`0x80..0xFF`)
+/// - `128` = unambiguous single-byte punctuator (`( ) { } [ ] ; , : ~ @`)
+priv const ASCII_CLASS: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 1u8, 1u8, 2u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    1u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8, 0u8, 128u8, 128u8, 0u8, 0u8, 128u8, 0u8, 0u8, 0u8,
+    56u8, 56u8, 56u8, 56u8, 56u8, 56u8, 56u8, 56u8, 56u8, 56u8, 128u8, 128u8, 0u8, 0u8, 0u8, 0u8,
+    128u8, 44u8, 44u8, 44u8, 44u8, 44u8, 44u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 128u8, 0u8, 128u8, 0u8, 12u8,
+    0u8, 44u8, 44u8, 44u8, 44u8, 44u8, 44u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8,
+    12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 12u8, 128u8, 0u8, 128u8, 128u8, 0u8,
+    64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8,
+    64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8,
+    64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8,
+    64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8,
+    64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8,
+    64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8,
+    64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8,
+    64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8, 64u8,
+]
 
 /// Lightweight snapshot of lexer position and side-table lengths for parser backtracking.
 @derive(Copy, Eq, Show)
@@ -45,6 +86,7 @@ pub fn Lexer.new(source: str, source_type: SourceType) -> Lexer {
 }
 
 /// Capture a checkpoint of the lexer state.
+@inline
 pub fn Lexer.checkpoint(lex: Lexer) -> LexerCheckpoint {
     LexerCheckpoint {
         pos: lex.pos,
@@ -55,6 +97,7 @@ pub fn Lexer.checkpoint(lex: Lexer) -> LexerCheckpoint {
 }
 
 /// Rewind the lexer back to a previously captured checkpoint.
+@inline
 pub fn Lexer.rewind(mut lex: Lexer, cp: LexerCheckpoint) {
     lex.pos = cp.pos
     lex.comments.truncate(cp.comments_len)
@@ -65,9 +108,10 @@ pub fn Lexer.rewind(mut lex: Lexer, cp: LexerCheckpoint) {
 /// Convenience helper: lex all normal-mode tokens (excluding EOF) for testing and inspection.
 pub fn tokenize(source: str, source_type: SourceType) -> Vec<Token> {
     let lex = Lexer.new(source, source_type)
-    let out: Vec<Token> = []
+    let est = source.len() / 5 + 8
+    let out: Vec<Token> = Vec.with_capacity<Token>(est)
     while true {
-        let tok = lex.next_token()
+        let tok = next_token_lazy(mut lex)
         if tok.kind is .Eof {
             break
         }
@@ -77,21 +121,20 @@ pub fn tokenize(source: str, source_type: SourceType) -> Vec<Token> {
 }
 
 // ---------------------------------------------------------------------------
-// Character Classification Helpers
+// Character Classification Helpers (O(1) Table-Driven)
 // ---------------------------------------------------------------------------
 
-priv fn is_ascii_alpha(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
-}
-
+@inline
 priv fn is_ascii_digit(b: u8) -> bool {
-    b >= '0' && b <= '9'
+    (ASCII_CLASS[b.to_u64()] & CLS_DIGIT) != 0u8
 }
 
+@inline
 priv fn is_hex_digit(b: u8) -> bool {
-    is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+    (ASCII_CLASS[b.to_u64()] & CLS_HEX) != 0u8
 }
 
+@inline
 priv fn hex_val(b: u8) -> u32 {
     if b >= '0' && b <= '9' {
         (b - '0').to_u32()
@@ -104,12 +147,14 @@ priv fn hex_val(b: u8) -> u32 {
     }
 }
 
+@inline
 priv fn is_ident_start_ascii(b: u8) -> bool {
-    is_ascii_alpha(b) || b == '_' || b == '$'
+    (ASCII_CLASS[b.to_u64()] & CLS_ID_START) != 0u8
 }
 
+@inline
 priv fn is_ident_continue_ascii(b: u8) -> bool {
-    is_ident_start_ascii(b) || is_ascii_digit(b)
+    (ASCII_CLASS[b.to_u64()] & CLS_ID_CONT) != 0u8
 }
 
 priv fn is_unicode_id_start(c: std.text.Char) -> bool {
@@ -135,17 +180,19 @@ priv fn is_unicode_id_continue(c: std.text.Char) -> bool {
         || c == 0xFF3F
 }
 
-priv fn is_unicode_line_terminator_at(src: str, pos: u64, n: u64) -> bool {
+@inline
+priv fn is_unicode_line_terminator_bytes(bytes: [u8], pos: u64, n: u64) -> bool {
     if pos + 2 >= n {
         return false
     }
-    if src.byte(pos) == 0xE2u8 && src.byte(pos + 1) == 0x80u8 {
-        let b2 = src.byte(pos + 2)
+    if bytes[pos] == 0xE2u8 && bytes[pos + 1] == 0x80u8 {
+        let b2 = bytes[pos + 2]
         return b2 == 0xA8u8 || b2 == 0xA9u8
     }
     false
 }
 
+@inline
 priv fn is_line_terminator_byte(b: u8) -> bool {
     b == '\n' || b == '\r'
 }
@@ -159,6 +206,7 @@ priv fn push_codepoint(mut buf: std.bytes.Bytes, cp: u32) {
     }
 }
 
+@cold
 priv fn push_error(mut lex: Lexer, msg: str, start: u64, end: u64) {
     lex.errors.push(Diagnostic.error(msg, Span.new(start, end)))
 }
@@ -168,153 +216,269 @@ priv fn push_error(mut lex: Lexer, msg: str, start: u64, end: u64) {
 // ---------------------------------------------------------------------------
 
 priv fn skip_trivia(mut lex: Lexer) -> bool {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    let pos = lex.pos
     let saw_newline = false
-    let n = lex.len
-    while lex.pos < n {
-        let b = lex.source.byte(lex.pos)
-        if b == ' ' || b == '\t' || b == 0x0Bu8 || b == 0x0Cu8 {
-            lex.pos += 1
-        } else if b == '\n' {
-            saw_newline = true
-            lex.pos += 1
-        } else if b == '\r' {
-            saw_newline = true
-            lex.pos += 1
-            if lex.pos < n && lex.source.byte(lex.pos) == '\n' {
-                lex.pos += 1
-            }
-        } else if b == '/' && lex.pos + 1 < n {
-            let next = lex.source.byte(lex.pos + 1)
-            if next == '/' {
-                let cstart = lex.pos
-                lex.pos += 2
-                while lex.pos < n {
-                    let cb = lex.source.byte(lex.pos)
-                    if cb == '\n' || cb == '\r' || is_unicode_line_terminator_at(lex.source, lex.pos, n) {
-                        break
+    while pos < n {
+        let b = bytes[pos]
+        if b < 128u8 {
+            let cls = ASCII_CLASS[b.to_u64()]
+            if (cls & CLS_WS) != 0u8 {
+                pos += 1
+            } else if (cls & CLS_NL) != 0u8 {
+                saw_newline = true
+                pos += 1
+                if b == '\r' && pos < n && bytes[pos] == '\n' {
+                    pos += 1
+                }
+            } else if b == '/' && pos + 1 < n {
+                let next = bytes[pos + 1]
+                if next == '/' {
+                    let cstart = pos
+                    pos += 2
+                    while pos < n {
+                        let cb = bytes[pos]
+                        if cb == '\n' || cb == '\r' || (cb == 0xE2u8 && is_unicode_line_terminator_bytes(bytes, pos, n)) {
+                            break
+                        }
+                        pos += 1
                     }
-                    lex.pos += 1
-                }
-                lex.comments.push(Comment { kind: .Line, span: Span.new(cstart, lex.pos) })
-            } else if next == '*' {
-                let cstart = lex.pos
-                lex.pos += 2
-                let closed = false
-                while lex.pos < n {
-                    let cb = lex.source.byte(lex.pos)
-                    if cb == '\n' || cb == '\r' {
-                        saw_newline = true
-                        lex.pos += 1
-                    } else if is_unicode_line_terminator_at(lex.source, lex.pos, n) {
-                        saw_newline = true
-                        lex.pos += 3
-                    } else if cb == '*' && lex.pos + 1 < n && lex.source.byte(lex.pos + 1) == '/' {
-                        lex.pos += 2
-                        closed = true
-                        break
-                    } else {
-                        lex.pos += 1
+                    lex.comments.push(Comment { kind: .Line, span: Span.new(cstart, pos) })
+                } else if next == '*' {
+                    let cstart = pos
+                    pos += 2
+                    let closed = false
+                    while pos < n {
+                        let cb = bytes[pos]
+                        if cb == '\n' || cb == '\r' {
+                            saw_newline = true
+                            pos += 1
+                        } else if cb == 0xE2u8 && is_unicode_line_terminator_bytes(bytes, pos, n) {
+                            saw_newline = true
+                            pos += 3
+                        } else if cb == '*' && pos + 1 < n && bytes[pos + 1] == '/' {
+                            pos += 2
+                            closed = true
+                            break
+                        } else {
+                            pos += 1
+                        }
                     }
+                    if !closed {
+                        push_error(mut lex, "unterminated block comment", cstart, pos)
+                    }
+                    lex.comments.push(Comment { kind: .Block, span: Span.new(cstart, pos) })
+                } else {
+                    break
                 }
-                if !closed {
-                    push_error(mut lex, "unterminated block comment", cstart, lex.pos)
-                }
-                lex.comments.push(Comment { kind: .Block, span: Span.new(cstart, lex.pos) })
             } else {
                 break
             }
-        } else if b >= 0x80u8 {
+        } else {
             // Check Unicode line terminators (LS/PS) and Unicode whitespace / BOM.
-            if is_unicode_line_terminator_at(lex.source, lex.pos, n) {
+            if is_unicode_line_terminator_bytes(bytes, pos, n) {
                 saw_newline = true
-                lex.pos += 3
+                pos += 3
             } else {
-                let dec = std.text.decode_char(lex.source, lex.pos)
+                let dec = std.text.decode_char(lex.source, pos)
                 if dec.c == 0xFEFF || dec.c == 0x00A0 || std.text.is_whitespace(dec.c) {
-                    lex.pos += dec.len
+                    pos += dec.len
                 } else {
                     break
                 }
             }
-        } else {
-            break
         }
     }
+    lex.pos = pos
     saw_newline
 }
 
 // ---------------------------------------------------------------------------
-// Core Next-Token Scanner
+// Core Next-Token Scanner (Zero-Clone Lazy Fast Path + Public Wrapper)
 // ---------------------------------------------------------------------------
 
-/// Scan the next token in standard JS/TS mode.
-pub fn Lexer.next_token(mut lex: Lexer) -> Token {
-    // Handle optional hashbang `#!...` at byte offset 0.
-    if !lex.hashbang_checked {
-        lex.hashbang_checked = true
-        if lex.pos == 0 && lex.len >= 2 && lex.source.byte(0) == '#' && lex.source.byte(1) == '!' {
-            let start: u64 = 0
-            lex.pos = 2
-            while lex.pos < lex.len {
-                let cb = lex.source.byte(lex.pos)
-                if cb == '\n' || cb == '\r' || is_unicode_line_terminator_at(lex.source, lex.pos, lex.len) {
-                    break
-                }
-                lex.pos += 1
+@cold
+priv fn scan_hashbang(mut lex: Lexer) -> Option<Token> {
+    lex.hashbang_checked = true
+    let hbytes: [u8] = lex.source
+    if lex.pos == 0 && hbytes.len >= 2 && hbytes[0] == '#' && hbytes[1] == '!' {
+        let pos: u64 = 2
+        let hn = hbytes.len
+        while pos < hn {
+            let cb = hbytes[pos]
+            if cb == '\n' || cb == '\r' || (cb == 0xE2u8 && is_unicode_line_terminator_bytes(hbytes, pos, hn)) {
+                break
             }
-            lex.cur_str = lex.source[2..lex.pos].clone()
-            let sp = Span.new(start, lex.pos)
-            lex.comments.push(Comment { kind: .Hashbang, span: sp })
-            return make_token(.Hashbang, sp, false, false)
+            pos += 1
+        }
+        lex.pos = pos
+        let sp = Span.new(0, pos)
+        lex.comments.push(Comment { kind: .Hashbang, span: sp })
+        return .Some(make_token(.Hashbang, sp, false, false))
+    }
+    .None
+}
+
+@cold
+priv fn scan_non_ascii_token(mut lex: Lexer, start: u64, nl: bool) -> Token {
+    let dec = std.text.decode_char(lex.source, start)
+    if is_unicode_id_start(dec.c) {
+        lex.pos = start
+        return scan_identifier_slow(mut lex, start, nl)
+    }
+    lex.pos = start + dec.len
+    push_error(mut lex, "unexpected character in source", start, lex.pos)
+    make_token(.Invalid, Span.new(start, lex.pos), nl, false)
+}
+
+/// Internal zero-clone scanner used by the parser and `tokenize`.
+/// Unifies ASCII whitespace skipping, ASCII identifier scanning, and 1-byte punctuators
+/// over a single `[u8]` slice borrow with zero helper calls on the hot path.
+priv fn next_token_lazy(mut lex: Lexer) -> Token {
+    if !lex.hashbang_checked {
+        if scan_hashbang(mut lex) is .Some(hb) {
+            return hb
         }
     }
 
-    let nl = skip_trivia(mut lex)
-    if lex.pos >= lex.len {
-        return make_token(.Eof, Span.empty(lex.pos), nl, false)
-    }
-
-    let start = lex.pos
-    let b = lex.source.byte(start)
-
-    // Identifiers and keywords (ASCII fast path + Unicode escape start)
-    if is_ident_start_ascii(b) || b == '\\' {
-        return scan_identifier(mut lex, start, nl)
-    }
-
-    // Numeric literals (starting with digit or `.digit`)
-    if is_ascii_digit(b) {
-        return scan_number(mut lex, start, nl)
-    }
-
-    // String literals
-    if b == '\'' || b == '"' {
-        return scan_string(mut lex, start, b, nl)
-    }
-
-    // Template literals
-    if b == '`' {
-        return scan_template(mut lex, start, nl, true)
-    }
-
-    // Private identifiers `#ident`
-    if b == '#' {
-        return scan_private_ident(mut lex, start, nl)
-    }
-
-    // Non-ASCII identifier start
-    if b >= 0x80u8 {
-        let dec = std.text.decode_char(lex.source, start)
-        if is_unicode_id_start(dec.c) {
-            return scan_identifier(mut lex, start, nl)
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    let pos = lex.pos
+    let nl = false
+    while pos < n {
+        let b = bytes[pos]
+        let cls = ASCII_CLASS[b.to_u64()]
+        if (cls & CLS_WS) != 0u8 {
+            pos += 1
+        } else if (cls & CLS_NL) != 0u8 {
+            nl = true
+            pos += 1
+            if b == '\r' && pos < n && bytes[pos] == '\n' {
+                pos += 1
+            }
+        } else if b == '/' && pos + 1 < n && (bytes[pos + 1] == '/' || bytes[pos + 1] == '*') {
+            lex.pos = pos
+            let extra_nl = skip_trivia(mut lex)
+            let tok = next_token_lazy(mut lex)
+            if (nl || extra_nl) && !tok.has_newline_before {
+                return make_token(tok.kind, tok.span, true, tok.escaped)
+            }
+            return tok
+        } else if (cls & CLS_NON_ASCII) != 0u8 {
+            lex.pos = pos
+            let extra_nl = skip_trivia(mut lex)
+            if lex.pos > pos {
+                let tok = next_token_lazy(mut lex)
+                if (nl || extra_nl) && !tok.has_newline_before {
+                    return make_token(tok.kind, tok.span, true, tok.escaped)
+                }
+                return tok
+            }
+            return scan_non_ascii_token(mut lex, pos, nl || extra_nl)
+        } else {
+            // Fast inline dispatch: `b` and `cls` are already in registers!
+            let start = pos
+            if (cls & CLS_ID_START) != 0u8 {
+                pos = start + 1
+                while pos < n && (ASCII_CLASS[bytes[pos].to_u64()] & CLS_ID_CONT) != 0u8 {
+                    pos += 1
+                }
+                if pos < n {
+                    let stop_b = bytes[pos]
+                    if stop_b == '\\' || stop_b >= 0x80u8 {
+                        lex.pos = pos
+                        return scan_identifier_slow(mut lex, start, nl)
+                    }
+                }
+                lex.pos = pos
+                let kind = keyword_from_bytes(bytes, start, pos - start)
+                return make_token(kind, Span.new(start, pos), nl, false)
+            }
+            if (cls & CLS_PUNCT1) != 0u8 {
+                let end = start + 1
+                lex.pos = end
+                let kind: TokenKind = match b {
+                    '(' => .LParen,
+                    ')' => .RParen,
+                    '{' => .LBrace,
+                    '}' => .RBrace,
+                    '[' => .LBrack,
+                    ']' => .RBrack,
+                    ';' => .Semicolon,
+                    ',' => .Comma,
+                    ':' => .Colon,
+                    '~' => .Tilde,
+                    _ => .At,
+                }
+                return make_token(kind, Span.new(start, end), nl, false)
+            }
+            lex.pos = start
+            if (cls & CLS_DIGIT) != 0u8 {
+                return scan_number_lazy(mut lex, start, nl)
+            }
+            if b == '\'' || b == '"' {
+                return scan_string_lazy(mut lex, start, b, nl)
+            }
+            if b == '`' {
+                return scan_template_lazy(mut lex, start, nl, true)
+            }
+            if b == '#' {
+                return scan_private_ident_lazy(mut lex, start, nl)
+            }
+            if b == '\\' {
+                return scan_identifier_slow(mut lex, start, nl)
+            }
+            return scan_punctuator_lazy(mut lex, start, b, nl)
         }
-        lex.pos += dec.len
-        push_error(mut lex, "unexpected character in source", start, lex.pos)
-        return make_token(.Invalid, Span.new(start, lex.pos), nl, false)
     }
 
-    // Punctuators & operators
-    scan_punctuator(mut lex, start, b, nl)
+    lex.pos = pos
+    make_token(.Eof, Span.empty(pos), nl, false)
+}
+
+/// Scan the next token in standard JS/TS mode (populates `cur_str`/`cur_extra` for direct lexer callers).
+pub fn Lexer.next_token(mut lex: Lexer) -> Token {
+    let tok = next_token_lazy(mut lex)
+    if !tok.escaped {
+        match tok.kind {
+            .Hashbang => {
+                lex.cur_str = lex.source[2..tok.span.end].clone()
+            },
+            .Ident | .Number | .BigInt => {
+                lex.cur_str = lex.source[tok.span.start..tok.span.end].clone()
+            },
+            .PrivateIdent => {
+                if tok.span.end > tok.span.start + 1 {
+                    lex.cur_str = lex.source[(tok.span.start + 1)..tok.span.end].clone()
+                } else {
+                    lex.cur_str = ""
+                }
+            },
+            .Str => {
+                lex.cur_extra = lex.source[tok.span.start..tok.span.end].clone()
+                if tok.span.end >= tok.span.start + 2 {
+                    lex.cur_str = lex.source[(tok.span.start + 1)..(tok.span.end - 1)].clone()
+                } else {
+                    lex.cur_str = ""
+                }
+            },
+            .NoSubstitutionTemplate | .TemplateTail => {
+                let raw = lex.source[(tok.span.start + 1)..(tok.span.end - 1)].clone()
+                lex.cur_extra = raw.clone()
+                lex.cur_str = move raw
+                lex.cur_cooked_ok = true
+            },
+            .TemplateHead | .TemplateMiddle => {
+                let raw = lex.source[(tok.span.start + 1)..(tok.span.end - 2)].clone()
+                lex.cur_extra = raw.clone()
+                lex.cur_str = move raw
+                lex.cur_cooked_ok = true
+            },
+            _ => (),
+        }
+    }
+    tok
 }
 
 // ---------------------------------------------------------------------------
@@ -322,19 +486,19 @@ pub fn Lexer.next_token(mut lex: Lexer) -> Token {
 // ---------------------------------------------------------------------------
 
 priv fn scan_unicode_escape_codepoint(mut lex: Lexer, esc_start: u64) -> Option<u32> {
-    // Assumes `\` and `u` have already been checked at esc_start, esc_start + 1.
-    let n = lex.len
+    let bytes: [u8] = lex.source
+    let n = bytes.len
     if lex.pos >= n {
         push_error(mut lex, "unterminated unicode escape sequence", esc_start, lex.pos)
         return .None
     }
-    if lex.source.byte(lex.pos) == '{' {
+    if bytes[lex.pos] == '{' {
         lex.pos += 1
         let val: u32 = 0
         let digits: u64 = 0
         let overflow = false
-        while lex.pos < n && lex.source.byte(lex.pos) != '}' {
-            let hb = lex.source.byte(lex.pos)
+        while lex.pos < n && bytes[lex.pos] != '}' {
+            let hb = bytes[lex.pos]
             if !is_hex_digit(hb) {
                 push_error(mut lex, "invalid hex digit in unicode code point escape", lex.pos, lex.pos + 1)
                 return .None
@@ -347,7 +511,7 @@ priv fn scan_unicode_escape_codepoint(mut lex: Lexer, esc_start: u64) -> Option<
             digits += 1
             lex.pos += 1
         }
-        if lex.pos >= n || lex.source.byte(lex.pos) != '}' {
+        if lex.pos >= n || bytes[lex.pos] != '}' {
             push_error(mut lex, "expected '}' to close unicode escape", esc_start, lex.pos)
             return .None
         }
@@ -358,7 +522,6 @@ priv fn scan_unicode_escape_codepoint(mut lex: Lexer, esc_start: u64) -> Option<
         }
         return .Some(val)
     }
-    // Fixed 4-hex-digit `\uXXXX`
     if lex.pos + 4 > n {
         push_error(mut lex, "expected 4 hex digits in unicode escape", esc_start, n)
         lex.pos = n
@@ -367,7 +530,7 @@ priv fn scan_unicode_escape_codepoint(mut lex: Lexer, esc_start: u64) -> Option<
     let val: u32 = 0
     let k: u64 = 0
     while k < 4 {
-        let hb = lex.source.byte(lex.pos + k)
+        let hb = bytes[lex.pos + k]
         if !is_hex_digit(hb) {
             push_error(mut lex, "invalid hex digit in unicode escape", lex.pos + k, lex.pos + k + 1)
             lex.pos += k
@@ -380,117 +543,118 @@ priv fn scan_unicode_escape_codepoint(mut lex: Lexer, esc_start: u64) -> Option<
     .Some(val)
 }
 
-priv fn scan_identifier(mut lex: Lexer, start: u64, nl: bool) -> Token {
-    let n = lex.len
+@cold
+priv fn scan_identifier_slow(mut lex: Lexer, start: u64, nl: bool) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
     let escaped = false
     let buf = std.bytes.Bytes.new()
+    if lex.pos > start {
+        buf.push_str_range(lex.source, start, lex.pos - start)
+    }
 
-    // Fast path: scan pure ASCII prefix before any `\` or non-ASCII byte.
     while lex.pos < n {
-        let b = lex.source.byte(lex.pos)
+        let b = bytes[lex.pos]
         if is_ident_continue_ascii(b) {
+            buf.push_byte(b)
             lex.pos += 1
-        } else if b == '\\' || b >= 0x80u8 {
-            break
+        } else if b == '\\' {
+            if lex.pos + 1 < n && bytes[lex.pos + 1] == 'u' {
+                let esc_start = lex.pos
+                lex.pos += 2
+                let cp_opt = scan_unicode_escape_codepoint(mut lex, esc_start)
+                if cp_opt is .Some(cp) {
+                    escaped = true
+                    let final_cp = cp
+                    if cp >= 0xD800 && cp <= 0xDBFF
+                        && lex.pos + 6 <= n
+                        && bytes[lex.pos] == '\\'
+                        && bytes[lex.pos + 1] == 'u'
+                        && bytes[lex.pos + 2] != '{'
+                    {
+                        let saved = lex.pos
+                        lex.pos += 2
+                        let low_opt = scan_unicode_escape_codepoint(mut lex, saved)
+                        if low_opt is .Some(low) {
+                            if low >= 0xDC00 && low <= 0xDFFF {
+                                final_cp = 0x10000 + ((cp - 0xD800) * 1024) + (low - 0xDC00)
+                            } else {
+                                lex.pos = saved
+                            }
+                        } else {
+                            lex.pos = saved
+                        }
+                    }
+                    push_codepoint(mut buf, final_cp)
+                } else {
+                    break
+                }
+            } else {
+                if lex.pos == start {
+                    lex.pos += 1
+                    push_error(mut lex, "unexpected '\\' in source", start, lex.pos)
+                    return make_token(.Invalid, Span.new(start, lex.pos), nl, false)
+                }
+                break
+            }
+        } else if b >= 0x80u8 {
+            let dec = std.text.decode_char(lex.source, lex.pos)
+            let ok = if lex.pos == start {
+                is_unicode_id_start(dec.c)
+            } else {
+                is_unicode_id_continue(dec.c)
+            }
+            if ok {
+                buf.push_str_range(lex.source, lex.pos, dec.len)
+                lex.pos += dec.len
+            } else {
+                break
+            }
         } else {
             break
         }
     }
 
-    // Check if we stopped at `\` or non-ASCII.
-    if lex.pos < n && (lex.source.byte(lex.pos) == '\\' || lex.source.byte(lex.pos) >= 0x80u8) {
-        buf.push_str_range(lex.source, start, lex.pos - start)
-        while lex.pos < n {
-            let b = lex.source.byte(lex.pos)
-            if is_ident_continue_ascii(b) {
-                buf.push_byte(b)
-                lex.pos += 1
-            } else if b == '\\' {
-                if lex.pos + 1 < n && lex.source.byte(lex.pos + 1) == 'u' {
-                    let esc_start = lex.pos
-                    lex.pos += 2
-                    let cp_opt = scan_unicode_escape_codepoint(mut lex, esc_start)
-                    if cp_opt is .Some(cp) {
-                        escaped = true
-                        // Check surrogate pair `\uD800..\uDBFF` followed by `\uDC00..\uDFFF`
-                        let final_cp = cp
-                        if cp >= 0xD800 && cp <= 0xDBFF
-                            && lex.pos + 6 <= n
-                            && lex.source.byte(lex.pos) == '\\'
-                            && lex.source.byte(lex.pos + 1) == 'u'
-                            && lex.source.byte(lex.pos + 2) != '{'
-                        {
-                            let saved = lex.pos
-                            lex.pos += 2
-                            let low_opt = scan_unicode_escape_codepoint(mut lex, saved)
-                            if low_opt is .Some(low) {
-                                if low >= 0xDC00 && low <= 0xDFFF {
-                                    final_cp = 0x10000 + ((cp - 0xD800) * 1024) + (low - 0xDC00)
-                                } else {
-                                    lex.pos = saved
-                                }
-                            } else {
-                                lex.pos = saved
-                            }
-                        }
-                        push_codepoint(mut buf, final_cp)
-                    } else {
-                        break
-                    }
-                } else {
-                    if lex.pos == start {
-                        lex.pos += 1
-                        push_error(mut lex, "unexpected '\\' in source", start, lex.pos)
-                        return make_token(.Invalid, Span.new(start, lex.pos), nl, false)
-                    }
-                    break
-                }
-            } else if b >= 0x80u8 {
-                let dec = std.text.decode_char(lex.source, lex.pos)
-                let ok = if lex.pos == start {
-                    is_unicode_id_start(dec.c)
-                } else {
-                    is_unicode_id_continue(dec.c)
-                }
-                if ok {
-                    buf.push_str_range(lex.source, lex.pos, dec.len)
-                    lex.pos += dec.len
-                } else {
-                    break
-                }
-            } else {
-                break
-            }
-        }
+    if escaped {
         let decoded = std.bytes.Bytes.into_str_lossy(move buf)
         let kind = keyword_from_str(decoded)
         lex.cur_str = move decoded
-        return make_token(kind, Span.new(start, lex.pos), nl, escaped)
+        return make_token(kind, Span.new(start, lex.pos), nl, true)
     }
-
-    let word = lex.source[start..lex.pos]
-    let kind = keyword_from_str(word)
-    lex.cur_str = word.clone()
-    make_token(kind, Span.new(start, lex.pos), nl, false)
+    make_token(.Ident, Span.new(start, lex.pos), nl, false)
 }
 
-priv fn scan_private_ident(mut lex: Lexer, start: u64, nl: bool) -> Token {
-    lex.pos += 1 // skip '#'
-    let n = lex.len
-    if lex.pos >= n {
-        push_error(mut lex, "expected identifier after '#'", start, lex.pos)
+priv fn scan_private_ident_lazy(mut lex: Lexer, start: u64, nl: bool) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    let name_start = start + 1
+    lex.pos = name_start
+    if name_start >= n {
+        push_error(mut lex, "expected identifier after '#'", start, name_start)
         lex.cur_str = ""
-        return make_token(.PrivateIdent, Span.new(start, lex.pos), nl, false)
+        return make_token(.PrivateIdent, Span.new(start, name_start), nl, true)
     }
-    let name_start = lex.pos
-    let b = lex.source.byte(name_start)
-    let valid_start = is_ident_start_ascii(b) || b == '\\' || (b >= 0x80u8 && is_unicode_id_start(std.text.decode_char(lex.source, name_start).c))
+    let b = bytes[name_start]
+    if is_ident_start_ascii(b) {
+        let pos = name_start + 1
+        while pos < n && (ASCII_CLASS[bytes[pos].to_u64()] & CLS_ID_CONT) != 0u8 {
+            pos += 1
+        }
+        if pos < n && (bytes[pos] == '\\' || bytes[pos] >= 0x80u8) {
+            lex.pos = pos
+            let ident_tok = scan_identifier_slow(mut lex, name_start, nl)
+            return make_token(.PrivateIdent, Span.new(start, lex.pos), nl, ident_tok.escaped)
+        }
+        lex.pos = pos
+        return make_token(.PrivateIdent, Span.new(start, pos), nl, false)
+    }
+    let valid_start = b == '\\' || (b >= 0x80u8 && is_unicode_id_start(std.text.decode_char(lex.source, name_start).c))
     if !valid_start {
         push_error(mut lex, "expected identifier after '#'", start, lex.pos)
         lex.cur_str = ""
-        return make_token(.PrivateIdent, Span.new(start, lex.pos), nl, false)
+        return make_token(.PrivateIdent, Span.new(start, lex.pos), nl, true)
     }
-    let ident_tok = scan_identifier(mut lex, name_start, nl)
+    let ident_tok = scan_identifier_slow(mut lex, name_start, nl)
     make_token(.PrivateIdent, Span.new(start, lex.pos), nl, ident_tok.escaped)
 }
 
@@ -498,31 +662,36 @@ priv fn scan_private_ident(mut lex: Lexer, start: u64, nl: bool) -> Token {
 // Numeric Literals (Decimal, Float, Exp, Hex, Binary, Octal, BigInt, `_`)
 // ---------------------------------------------------------------------------
 
-priv fn scan_digits_with_sep(mut lex: Lexer, base: u64, allow_leading_sep: bool) -> (u64, bool, u64) {
-    // Returns (digit_count, bad_sep, int_value_saturating)
-    let n = lex.len
+priv fn scan_digits_with_sep(mut lex: Lexer, base: u64, allow_leading_sep: bool) -> (u64, bool, u64, bool, bool) {
+    // Returns (digit_count, bad_sep, int_value_saturating, overflow, saw_sep)
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    let pos = lex.pos
     let count: u64 = 0
     let prev_sep = false
     let bad_sep = false
+    let saw_sep = false
     let val: u64 = 0
     let overflow = false
-    if !allow_leading_sep && lex.pos < n && lex.source.byte(lex.pos) == '_' {
+    if !allow_leading_sep && pos < n && bytes[pos] == '_' {
         bad_sep = true
     }
-    while lex.pos < n {
-        let b = lex.source.byte(lex.pos)
+    let max_before_mul = std.u64.MAX / base
+    while pos < n {
+        let b = bytes[pos]
         if b == '_' {
+            saw_sep = true
             if prev_sep || (count == 0 && !allow_leading_sep) {
                 bad_sep = true
             }
             prev_sep = true
-            lex.pos += 1
+            pos += 1
         } else {
             let valid = match base {
+                10 => b >= '0' && b <= '9',
+                16 => is_hex_digit(b),
                 2 => b == '0' || b == '1',
                 8 => b >= '0' && b <= '7',
-                10 => is_ascii_digit(b),
-                16 => is_hex_digit(b),
                 _ => false,
             }
             if !valid {
@@ -531,28 +700,31 @@ priv fn scan_digits_with_sep(mut lex: Lexer, base: u64, allow_leading_sep: bool)
             prev_sep = false
             count += 1
             if !overflow {
-                let d = hex_val(b).to_u64()
-                if val <= (std.u64.MAX - d) / base {
+                let d = if base == 10 { (b - '0').to_u64() } else { hex_val(b).to_u64() }
+                if val < max_before_mul || (val == max_before_mul && d <= std.u64.MAX % base) {
                     val = val * base + d
                 } else {
                     overflow = true
                 }
             }
-            lex.pos += 1
+            pos += 1
         }
     }
+    lex.pos = pos
     if prev_sep {
         bad_sep = true
     }
-    (count, bad_sep, val)
+    (count, bad_sep, val, overflow, saw_sep)
 }
 
+@cold
 priv fn strip_underscores(s: view str) -> str {
-    let out = std.bytes.Bytes.new()
-    let n = s.len()
+    let bytes: [u8] = s
+    let n = bytes.len
+    let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
-        let b = s.byte(i)
+        let b = bytes[i]
         if b != '_' {
             out.push_byte(b)
         }
@@ -561,14 +733,15 @@ priv fn strip_underscores(s: view str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-priv fn scan_number(mut lex: Lexer, start: u64, nl: bool) -> Token {
-    let n = lex.len
+priv fn scan_number_lazy(mut lex: Lexer, start: u64, nl: bool) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
     let is_float = false
     let is_legacy_octal = false
     let base: u64 = 10
 
-    if lex.source.byte(start) == '0' && start + 1 < n {
-        let next = lex.source.byte(start + 1)
+    if bytes[start] == '0' && start + 1 < n {
+        let next = bytes[start + 1]
         if next == 'x' || next == 'X' {
             base = 16
             lex.pos = start + 2
@@ -586,52 +759,57 @@ priv fn scan_number(mut lex: Lexer, start: u64, nl: bool) -> Token {
     }
 
     if base != 10 {
-        let (cnt, bad_sep, int_val) = scan_digits_with_sep(mut lex, base, false)
+        let (cnt, bad_sep, int_val, _, _) = scan_digits_with_sep(mut lex, base, false)
         if cnt == 0 {
             push_error(mut lex, "expected digits in radix numeric literal", start, lex.pos)
         }
         if bad_sep {
             push_error(mut lex, "invalid numeric separator in literal", start, lex.pos)
         }
-        if lex.pos < n && lex.source.byte(lex.pos) == 'n' {
+        if lex.pos < n && bytes[lex.pos] == 'n' {
             lex.pos += 1
             check_after_number(mut lex, start)
-            lex.cur_str = lex.source[start..lex.pos].clone()
             return make_token(.BigInt, Span.new(start, lex.pos), nl, false)
         }
         check_after_number(mut lex, start)
-        lex.cur_str = lex.source[start..lex.pos].clone()
         lex.cur_num = int_val.to_f64()
         return make_token(.Number, Span.new(start, lex.pos), nl, false)
     }
 
     // Decimal / float / scientific notation
-    let (_, bad_sep_int, _) = scan_digits_with_sep(mut lex, 10, false)
+    let (_, bad_sep_int, int_val, int_overflow, sep_int) = scan_digits_with_sep(mut lex, 10, false)
     let bad_sep = bad_sep_int
+    let saw_sep = sep_int
 
     // Fractional part
-    if lex.pos < n && lex.source.byte(lex.pos) == '.' {
+    if lex.pos < n && bytes[lex.pos] == '.' {
         is_float = true
         lex.pos += 1
-        let (_, bad_sep_frac, _) = scan_digits_with_sep(mut lex, 10, false)
+        let (_, bad_sep_frac, _, _, sep_frac) = scan_digits_with_sep(mut lex, 10, false)
         if bad_sep_frac {
             bad_sep = true
+        }
+        if sep_frac {
+            saw_sep = true
         }
     }
 
     // Exponent part
-    if lex.pos < n && (lex.source.byte(lex.pos) == 'e' || lex.source.byte(lex.pos) == 'E') {
+    if lex.pos < n && (bytes[lex.pos] == 'e' || bytes[lex.pos] == 'E') {
         is_float = true
         lex.pos += 1
-        if lex.pos < n && (lex.source.byte(lex.pos) == '+' || lex.source.byte(lex.pos) == '-') {
+        if lex.pos < n && (bytes[lex.pos] == '+' || bytes[lex.pos] == '-') {
             lex.pos += 1
         }
-        let (exp_cnt, bad_sep_exp, _) = scan_digits_with_sep(mut lex, 10, false)
+        let (exp_cnt, bad_sep_exp, _, _, sep_exp) = scan_digits_with_sep(mut lex, 10, false)
         if exp_cnt == 0 {
             push_error(mut lex, "expected digits in numeric exponent", start, lex.pos)
         }
         if bad_sep_exp {
             bad_sep = true
+        }
+        if sep_exp {
+            saw_sep = true
         }
     }
 
@@ -640,57 +818,71 @@ priv fn scan_number(mut lex: Lexer, start: u64, nl: bool) -> Token {
     }
 
     // BigInt suffix `n`
-    if lex.pos < n && lex.source.byte(lex.pos) == 'n' {
+    if lex.pos < n && bytes[lex.pos] == 'n' {
         lex.pos += 1
         if is_float || is_legacy_octal {
             push_error(mut lex, "bigint literal must be an integer without decimals or leading zero", start, lex.pos)
         }
         check_after_number(mut lex, start)
-        lex.cur_str = lex.source[start..lex.pos].clone()
         return make_token(.BigInt, Span.new(start, lex.pos), nl, false)
     }
 
     check_after_number(mut lex, start)
-    let raw = lex.source[start..lex.pos]
-    lex.cur_str = raw.clone()
-    let cleaned = strip_underscores(raw)
-    lex.cur_num = try { std.num.parse_f64(cleaned)? } catch { std.Malformed { .. } => 0.0 }
+    if !is_float && !int_overflow {
+        // Fast path: exact integer conversion without allocating or calling `parse_f64`.
+        lex.cur_num = int_val.to_f64()
+    } else if !saw_sep {
+        let raw = lex.source[start..lex.pos]
+        lex.cur_num = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => 0.0 }
+    } else {
+        let cleaned = strip_underscores(lex.source[start..lex.pos])
+        lex.cur_num = try { std.num.parse_f64(cleaned)? } catch { std.Malformed { .. } => 0.0 }
+    }
     make_token(.Number, Span.new(start, lex.pos), nl, false)
 }
 
-priv fn scan_dot_number(mut lex: Lexer, start: u64, nl: bool) -> Token {
-    // Leading `.` followed by digit (e.g. `.5`, `.25e-2`)
-    lex.pos += 1 // skip '.'
-    let (_, bad_sep_frac, _) = scan_digits_with_sep(mut lex, 10, false)
+priv fn scan_dot_number_lazy(mut lex: Lexer, start: u64, nl: bool) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    lex.pos = start + 1 // skip '.'
+    let (_, bad_sep_frac, _, _, sep_frac) = scan_digits_with_sep(mut lex, 10, false)
     let bad_sep = bad_sep_frac
-    let n = lex.len
-    if lex.pos < n && (lex.source.byte(lex.pos) == 'e' || lex.source.byte(lex.pos) == 'E') {
+    let saw_sep = sep_frac
+    if lex.pos < n && (bytes[lex.pos] == 'e' || bytes[lex.pos] == 'E') {
         lex.pos += 1
-        if lex.pos < n && (lex.source.byte(lex.pos) == '+' || lex.source.byte(lex.pos) == '-') {
+        if lex.pos < n && (bytes[lex.pos] == '+' || bytes[lex.pos] == '-') {
             lex.pos += 1
         }
-        let (exp_cnt, bad_sep_exp, _) = scan_digits_with_sep(mut lex, 10, false)
+        let (exp_cnt, bad_sep_exp, _, _, sep_exp) = scan_digits_with_sep(mut lex, 10, false)
         if exp_cnt == 0 {
             push_error(mut lex, "expected digits in numeric exponent", start, lex.pos)
         }
         if bad_sep_exp {
             bad_sep = true
         }
+        if sep_exp {
+            saw_sep = true
+        }
     }
     if bad_sep {
         push_error(mut lex, "invalid numeric separator in literal", start, lex.pos)
     }
     check_after_number(mut lex, start)
-    let raw = lex.source[start..lex.pos]
-    lex.cur_str = raw.clone()
-    let cleaned = strip_underscores(raw)
-    lex.cur_num = try { std.num.parse_f64(cleaned)? } catch { std.Malformed { .. } => 0.0 }
+    if !saw_sep {
+        let raw = lex.source[start..lex.pos]
+        lex.cur_num = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => 0.0 }
+    } else {
+        let cleaned = strip_underscores(lex.source[start..lex.pos])
+        lex.cur_num = try { std.num.parse_f64(cleaned)? } catch { std.Malformed { .. } => 0.0 }
+    }
     make_token(.Number, Span.new(start, lex.pos), nl, false)
 }
 
+@inline
 priv fn check_after_number(mut lex: Lexer, start: u64) {
-    if lex.pos < lex.len {
-        let b = lex.source.byte(lex.pos)
+    let bytes: [u8] = lex.source
+    if lex.pos < bytes.len {
+        let b = bytes[lex.pos]
         if is_ident_start_ascii(b) {
             push_error(mut lex, "identifier immediately following numeric literal", start, lex.pos + 1)
         }
@@ -702,13 +894,13 @@ priv fn check_after_number(mut lex: Lexer, start: u64) {
 // ---------------------------------------------------------------------------
 
 priv fn scan_escape_seq(mut lex: Lexer, mut buf: std.bytes.Bytes, is_template: bool) -> bool {
-    // Assumes `\` was already consumed. Returns false if escape is invalid (for tagged templates).
-    let n = lex.len
+    let bytes: [u8] = lex.source
+    let n = bytes.len
     if lex.pos >= n {
         return false
     }
     let esc_start = lex.pos - 1
-    let b = lex.source.byte(lex.pos)
+    let b = bytes[lex.pos]
     lex.pos += 1
     match b {
         'n' => { buf.push_byte('\n'); true },
@@ -722,24 +914,22 @@ priv fn scan_escape_seq(mut lex: Lexer, mut buf: std.bytes.Bytes, is_template: b
         '"' => { buf.push_byte('"'); true },
         '`' => { buf.push_byte('`'); true },
         '$' => { buf.push_byte('$'); true },
-        '\n' => true, // Line continuation
+        '\n' => true,
         '\r' => {
-            if lex.pos < n && lex.source.byte(lex.pos) == '\n' {
+            if lex.pos < n && bytes[lex.pos] == '\n' {
                 lex.pos += 1
             }
             true
         },
         '0' => {
-            // `\0` valid if not followed by digit
-            if lex.pos < n && is_ascii_digit(lex.source.byte(lex.pos)) {
+            if lex.pos < n && is_ascii_digit(bytes[lex.pos]) {
                 if is_template {
                     return false
                 }
-                // Legacy octal escape in non-strict string
                 let val: u32 = 0
                 let k: u64 = 0
                 while k < 2 && lex.pos < n {
-                    let ob = lex.source.byte(lex.pos)
+                    let ob = bytes[lex.pos]
                     if ob >= '0' && ob <= '7' {
                         val = val * 8 + (ob - '0').to_u32()
                         lex.pos += 1
@@ -757,10 +947,10 @@ priv fn scan_escape_seq(mut lex: Lexer, mut buf: std.bytes.Bytes, is_template: b
         },
         'x' => {
             if lex.pos + 2 <= n
-                && is_hex_digit(lex.source.byte(lex.pos))
-                && is_hex_digit(lex.source.byte(lex.pos + 1))
+                && is_hex_digit(bytes[lex.pos])
+                && is_hex_digit(bytes[lex.pos + 1])
             {
-                let v = hex_val(lex.source.byte(lex.pos)) * 16 + hex_val(lex.source.byte(lex.pos + 1))
+                let v = hex_val(bytes[lex.pos]) * 16 + hex_val(bytes[lex.pos + 1])
                 lex.pos += 2
                 push_codepoint(mut buf, v)
                 true
@@ -773,7 +963,6 @@ priv fn scan_escape_seq(mut lex: Lexer, mut buf: std.bytes.Bytes, is_template: b
         },
         'u' => {
             if is_template {
-                // Silent check for tagged templates
                 let saved_errs = lex.errors.len()
                 let cp_opt = scan_unicode_escape_codepoint(mut lex, esc_start)
                 if cp_opt is .Some(cp) {
@@ -799,15 +988,14 @@ priv fn scan_escape_seq(mut lex: Lexer, mut buf: std.bytes.Bytes, is_template: b
             if is_template && b >= '1' && b <= '9' {
                 return false
             }
-            if b == 0xE2u8 && lex.pos + 1 < n && lex.source.byte(lex.pos) == 0x80u8 {
-                let b2 = lex.source.byte(lex.pos + 1)
+            if b == 0xE2u8 && lex.pos + 1 < n && bytes[lex.pos] == 0x80u8 {
+                let b2 = bytes[lex.pos + 1]
                 if b2 == 0xA8u8 || b2 == 0xA9u8 {
                     lex.pos += 2
                     return true
                 }
             }
             if b >= 0x80u8 {
-                // Rewind 1 byte and copy full UTF-8 scalar
                 let dec = std.text.decode_char(lex.source, lex.pos - 1)
                 buf.push_str_range(lex.source, lex.pos - 1, dec.len)
                 lex.pos = (lex.pos - 1) + dec.len
@@ -820,12 +1008,13 @@ priv fn scan_escape_seq(mut lex: Lexer, mut buf: std.bytes.Bytes, is_template: b
 }
 
 priv fn combine_surrogate_if_needed(mut lex: Lexer, cp: u32, silent: bool) -> u32 {
-    let n = lex.len
+    let bytes: [u8] = lex.source
+    let n = bytes.len
     if cp >= 0xD800 && cp <= 0xDBFF
         && lex.pos + 6 <= n
-        && lex.source.byte(lex.pos) == '\\'
-        && lex.source.byte(lex.pos + 1) == 'u'
-        && lex.source.byte(lex.pos + 2) != '{'
+        && bytes[lex.pos] == '\\'
+        && bytes[lex.pos + 1] == 'u'
+        && bytes[lex.pos + 2] != '{'
     {
         let saved = lex.pos
         let saved_errs = lex.errors.len()
@@ -844,15 +1033,39 @@ priv fn combine_surrogate_if_needed(mut lex: Lexer, cp: u32, silent: bool) -> u3
     cp
 }
 
-priv fn scan_string(mut lex: Lexer, start: u64, quote: u8, nl: bool) -> Token {
-    lex.pos += 1 // skip opening quote
-    let n = lex.len
-    let buf = std.bytes.Bytes.new()
-    let chunk_start = lex.pos
+priv fn scan_string_lazy(mut lex: Lexer, start: u64, quote: u8, nl: bool) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    let pos = start + 1
+
+    // Fast path: scan unescaped string literal with zero heap allocations.
+    while pos < n {
+        let b = bytes[pos]
+        if b == quote {
+            pos += 1
+            lex.pos = pos
+            return make_token(.Str, Span.new(start, pos), nl, false)
+        }
+        if b == '\\' || b == '\n' || b == '\r' {
+            break
+        }
+        pos += 1
+    }
+
+    lex.pos = pos
+    scan_string_slow(mut lex, start, quote, nl)
+}
+
+@cold
+priv fn scan_string_slow(mut lex: Lexer, start: u64, quote: u8, nl: bool) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    let buf = std.bytes.Bytes.with_capacity(lex.pos - start + 16)
+    let chunk_start = start + 1
     let closed = false
 
     while lex.pos < n {
-        let b = lex.source.byte(lex.pos)
+        let b = bytes[lex.pos]
         if b == quote {
             buf.push_str_range(lex.source, chunk_start, lex.pos - chunk_start)
             lex.pos += 1
@@ -880,30 +1093,68 @@ priv fn scan_string(mut lex: Lexer, start: u64, quote: u8, nl: bool) -> Token {
 
     lex.cur_str = std.bytes.Bytes.into_str_lossy(move buf)
     lex.cur_extra = lex.source[start..lex.pos].clone()
-    make_token(.Str, Span.new(start, lex.pos), nl, false)
+    make_token(.Str, Span.new(start, lex.pos), nl, true)
 }
 
 // ---------------------------------------------------------------------------
 // Template Literals (Head, Middle, Tail, NoSubstitution)
 // ---------------------------------------------------------------------------
 
-priv fn scan_template(mut lex: Lexer, start: u64, nl: bool, is_head: bool) -> Token {
-    lex.pos += 1 // skip opening `` ` `` or `}`
-    let n = lex.len
-    let raw_buf = std.bytes.Bytes.new()
-    let cooked_buf = std.bytes.Bytes.new()
+priv fn scan_template_lazy(mut lex: Lexer, start: u64, nl: bool, is_head: bool) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    let pos = start + 1 // skip opening `` ` `` or `}`
+
+    // Fast path: scan template quasi without `\` or `\r` (zero temporary buffers!).
+    while pos < n {
+        let b = bytes[pos]
+        if b == '`' {
+            pos += 1
+            lex.pos = pos
+            lex.cur_cooked_ok = true
+            let kind: TokenKind = if is_head { .NoSubstitutionTemplate } else { .TemplateTail }
+            return make_token(kind, Span.new(start, pos), nl, false)
+        }
+        if b == '$' && pos + 1 < n && bytes[pos + 1] == '{' {
+            pos += 2
+            lex.pos = pos
+            lex.cur_cooked_ok = true
+            let kind: TokenKind = if is_head { .TemplateHead } else { .TemplateMiddle }
+            return make_token(kind, Span.new(start, pos), nl, false)
+        }
+        if b == '\\' || b == '\r' {
+            break
+        }
+        pos += 1
+    }
+
+    lex.pos = pos
+    scan_template_slow(mut lex, start, nl, is_head)
+}
+
+@cold
+priv fn scan_template_slow(mut lex: Lexer, start: u64, nl: bool, is_head: bool) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    let prefix_len = lex.pos - (start + 1)
+    let raw_buf = std.bytes.Bytes.with_capacity(prefix_len + 16)
+    let cooked_buf = std.bytes.Bytes.with_capacity(prefix_len + 16)
+    if prefix_len > 0 {
+        raw_buf.push_str_range(lex.source, start + 1, prefix_len)
+        cooked_buf.push_str_range(lex.source, start + 1, prefix_len)
+    }
     let cooked_ok = true
     let closed_kind: TokenKind = if is_head { .NoSubstitutionTemplate } else { .TemplateTail }
     let terminated = false
 
     while lex.pos < n {
-        let b = lex.source.byte(lex.pos)
+        let b = bytes[lex.pos]
         if b == '`' {
             lex.pos += 1
             closed_kind = if is_head { .NoSubstitutionTemplate } else { .TemplateTail }
             terminated = true
             break
-        } else if b == '$' && lex.pos + 1 < n && lex.source.byte(lex.pos + 1) == '{' {
+        } else if b == '$' && lex.pos + 1 < n && bytes[lex.pos + 1] == '{' {
             lex.pos += 2
             closed_kind = if is_head { .TemplateHead } else { .TemplateMiddle }
             terminated = true
@@ -917,13 +1168,12 @@ priv fn scan_template(mut lex: Lexer, start: u64, nl: bool, is_head: bool) -> To
                 if !ok {
                     cooked_ok = false
                 }
-                // Append normalized raw bytes for the escape sequence.
                 let i = raw_esc_start
                 while i < lex.pos {
-                    let rb = lex.source.byte(i)
+                    let rb = bytes[i]
                     if rb == '\r' {
                         raw_buf.push_byte('\n')
-                        if i + 1 < lex.pos && lex.source.byte(i + 1) == '\n' {
+                        if i + 1 < lex.pos && bytes[i + 1] == '\n' {
                             i += 2
                         } else {
                             i += 1
@@ -935,11 +1185,10 @@ priv fn scan_template(mut lex: Lexer, start: u64, nl: bool, is_head: bool) -> To
                 }
             }
         } else if b == '\r' {
-            // Normalize CR and CRLF to LF in both raw and cooked template values.
             raw_buf.push_byte('\n')
             cooked_buf.push_byte('\n')
             lex.pos += 1
-            if lex.pos < n && lex.source.byte(lex.pos) == '\n' {
+            if lex.pos < n && bytes[lex.pos] == '\n' {
                 lex.pos += 1
             }
         } else {
@@ -956,13 +1205,25 @@ priv fn scan_template(mut lex: Lexer, start: u64, nl: bool, is_head: bool) -> To
     lex.cur_str = std.bytes.Bytes.into_str_lossy(move cooked_buf)
     lex.cur_extra = std.bytes.Bytes.into_str_lossy(move raw_buf)
     lex.cur_cooked_ok = cooked_ok
-    make_token(closed_kind, Span.new(start, lex.pos), nl, false)
+    make_token(closed_kind, Span.new(start, lex.pos), nl, true)
+}
+
+priv fn re_lex_template_tail_lazy(mut lex: Lexer, brace_tok: Token) -> Token {
+    lex.pos = brace_tok.span.start
+    scan_template_lazy(mut lex, brace_tok.span.start, brace_tok.has_newline_before, false)
 }
 
 /// Re-lex a closing `}` token as the continuation of an enclosing template literal.
 pub fn Lexer.re_lex_template_tail(mut lex: Lexer, brace_tok: Token) -> Token {
-    lex.pos = brace_tok.span.start
-    scan_template(mut lex, brace_tok.span.start, brace_tok.has_newline_before, false)
+    let tok = re_lex_template_tail_lazy(mut lex, brace_tok)
+    if !tok.escaped {
+        let inner_end = if tok.kind is .TemplateMiddle { tok.span.end - 2 } else { tok.span.end - 1 }
+        let raw = lex.source[(tok.span.start + 1)..inner_end].clone()
+        lex.cur_extra = raw.clone()
+        lex.cur_str = move raw
+        lex.cur_cooked_ok = true
+    }
+    tok
 }
 
 // ---------------------------------------------------------------------------
@@ -971,22 +1232,23 @@ pub fn Lexer.re_lex_template_tail(mut lex: Lexer, brace_tok: Token) -> Token {
 
 /// Re-lex a `Slash` or `SlashEq` token as a regular expression literal `/pattern/flags`.
 pub fn Lexer.re_lex_regex(mut lex: Lexer, slash_tok: Token) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
     let start = slash_tok.span.start
     lex.pos = start + 1 // skip opening '/'
-    let n = lex.len
     let pat_start = lex.pos
     let in_class = false
     let closed = false
 
     while lex.pos < n {
-        let b = lex.source.byte(lex.pos)
+        let b = bytes[lex.pos]
         if b == '\\' {
             lex.pos += 1
             if lex.pos >= n {
                 break
             }
-            let eb = lex.source.byte(lex.pos)
-            if is_line_terminator_byte(eb) || is_unicode_line_terminator_at(lex.source, lex.pos, n) {
+            let eb = bytes[lex.pos]
+            if is_line_terminator_byte(eb) || (eb == 0xE2u8 && is_unicode_line_terminator_bytes(bytes, lex.pos, n)) {
                 break
             }
             lex.pos += 1
@@ -999,7 +1261,7 @@ pub fn Lexer.re_lex_regex(mut lex: Lexer, slash_tok: Token) -> Token {
         } else if b == '/' && !in_class {
             closed = true
             break
-        } else if is_line_terminator_byte(b) || is_unicode_line_terminator_at(lex.source, lex.pos, n) {
+        } else if is_line_terminator_byte(b) || (b == 0xE2u8 && is_unicode_line_terminator_bytes(bytes, lex.pos, n)) {
             break
         } else {
             lex.pos += 1
@@ -1023,7 +1285,7 @@ pub fn Lexer.re_lex_regex(mut lex: Lexer, slash_tok: Token) -> Token {
     let seen_v = false
     let seen_y = false
     while lex.pos < n {
-        let fb = lex.source.byte(lex.pos)
+        let fb = bytes[lex.pos]
         if !is_ident_continue_ascii(fb) {
             break
         }
@@ -1052,7 +1314,7 @@ pub fn Lexer.re_lex_regex(mut lex: Lexer, slash_tok: Token) -> Token {
 
     lex.cur_str = lex.source[pat_start..pat_end].clone()
     lex.cur_extra = lex.source[flags_start..lex.pos].clone()
-    make_token(.RegExp, Span.new(start, lex.pos), slash_tok.has_newline_before, false)
+    make_token(.RegExp, Span.new(start, lex.pos), slash_tok.has_newline_before, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,6 +1322,7 @@ pub fn Lexer.re_lex_regex(mut lex: Lexer, slash_tok: Token) -> Token {
 // ---------------------------------------------------------------------------
 
 /// Split `>>`, `>>>`, `>=`, `>>=`, `>>>=` into a single `>` for nested TS generics.
+@inline
 pub fn Lexer.re_lex_right_angle(mut lex: Lexer, tok: Token) -> Token {
     if tok.kind is .ShiftRight | .ShiftRight3 | .GtEq | .ShiftRightEq | .ShiftRight3Eq {
         let end = tok.span.start + 1
@@ -1070,6 +1333,7 @@ pub fn Lexer.re_lex_right_angle(mut lex: Lexer, tok: Token) -> Token {
 }
 
 /// Split `<<`, `<<=` into a single `<` for nested TS generic function types.
+@inline
 pub fn Lexer.re_lex_left_angle(mut lex: Lexer, tok: Token) -> Token {
     if tok.kind is .ShiftLeft | .ShiftLeftEq {
         let end = tok.span.start + 1
@@ -1083,89 +1347,134 @@ pub fn Lexer.re_lex_left_angle(mut lex: Lexer, tok: Token) -> Token {
 // JSX Lexing Modes
 // ---------------------------------------------------------------------------
 
-/// Scan the next JSX child token (`<`, `{`, `}`, `>`, `JSXText`, or `Eof`).
-pub fn Lexer.next_jsx_child(mut lex: Lexer) -> Token {
-    let n = lex.len
-    if lex.pos >= n {
-        return make_token(.Eof, Span.empty(lex.pos), false, false)
-    }
+priv fn next_jsx_child_lazy(mut lex: Lexer) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
     let start = lex.pos
-    let b = lex.source.byte(start)
+    if start >= n {
+        return make_token(.Eof, Span.empty(start), false, false)
+    }
+    let b = bytes[start]
     if b == '<' {
-        lex.pos += 1
-        return make_token(.LAngle, Span.new(start, lex.pos), false, false)
+        lex.pos = start + 1
+        return make_token(.LAngle, Span.new(start, start + 1), false, false)
     }
     if b == '{' {
-        lex.pos += 1
-        return make_token(.LBrace, Span.new(start, lex.pos), false, false)
+        lex.pos = start + 1
+        return make_token(.LBrace, Span.new(start, start + 1), false, false)
     }
     if b == '}' {
-        lex.pos += 1
-        return make_token(.RBrace, Span.new(start, lex.pos), false, false)
+        lex.pos = start + 1
+        return make_token(.RBrace, Span.new(start, start + 1), false, false)
     }
     if b == '>' {
-        lex.pos += 1
-        return make_token(.RAngle, Span.new(start, lex.pos), false, false)
+        lex.pos = start + 1
+        return make_token(.RAngle, Span.new(start, start + 1), false, false)
     }
-    while lex.pos < n {
-        let cb = lex.source.byte(lex.pos)
+    let pos = start
+    let has_amp = false
+    while pos < n {
+        let cb = bytes[pos]
         if cb == '<' || cb == '{' || cb == '}' || cb == '>' {
             break
         }
-        lex.pos += 1
+        if cb == '&' {
+            has_amp = true
+        }
+        pos += 1
     }
-    let raw = lex.source[start..lex.pos]
-    lex.cur_extra = raw.clone()
-    lex.cur_str = decode_jsx_entities(raw)
-    make_token(.JsxText, Span.new(start, lex.pos), false, false)
+    lex.pos = pos
+    if has_amp {
+        let raw = lex.source[start..pos]
+        lex.cur_extra = raw.clone()
+        lex.cur_str = decode_jsx_entities(raw)
+        return make_token(.JsxText, Span.new(start, pos), false, true)
+    }
+    make_token(.JsxText, Span.new(start, pos), false, false)
+}
+
+/// Scan the next JSX child token (`<`, `{`, `}`, `>`, `JSXText`, or `Eof`).
+pub fn Lexer.next_jsx_child(mut lex: Lexer) -> Token {
+    let tok = next_jsx_child_lazy(mut lex)
+    if tok.kind is .JsxText && !tok.escaped {
+        let raw = lex.source[tok.span.start..tok.span.end].clone()
+        lex.cur_extra = raw.clone()
+        lex.cur_str = move raw
+    }
+    tok
+}
+
+priv fn next_jsx_attr_value_lazy(mut lex: Lexer) -> Token {
+    let nl = skip_trivia(mut lex)
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    let start = lex.pos
+    if start >= n {
+        return make_token(.Eof, Span.empty(start), nl, false)
+    }
+    let b = bytes[start]
+    if b == '"' || b == '\'' {
+        let pos = start + 1
+        let inner_start = pos
+        let has_amp = false
+        let closed = false
+        while pos < n {
+            let cb = bytes[pos]
+            if cb == b {
+                closed = true
+                break
+            }
+            if cb == '&' {
+                has_amp = true
+            }
+            pos += 1
+        }
+        let inner_end = pos
+        if closed {
+            pos += 1
+        } else {
+            push_error(mut lex, "unterminated JSX string literal", start, pos)
+        }
+        lex.pos = pos
+        if closed && !has_amp {
+            return make_token(.Str, Span.new(start, pos), nl, false)
+        }
+        lex.cur_extra = lex.source[start..pos].clone()
+        lex.cur_str = if has_amp {
+            decode_jsx_entities(lex.source[inner_start..inner_end])
+        } else {
+            lex.source[inner_start..inner_end].clone()
+        }
+        return make_token(.Str, Span.new(start, pos), nl, true)
+    }
+    next_token_lazy(mut lex)
 }
 
 /// Scan the next JSX attribute value (JSX verbatim string literal or normal token).
 pub fn Lexer.next_jsx_attr_value(mut lex: Lexer) -> Token {
-    let nl = skip_trivia(mut lex)
-    if lex.pos >= lex.len {
-        return make_token(.Eof, Span.empty(lex.pos), nl, false)
+    let tok = next_jsx_attr_value_lazy(mut lex)
+    if tok.kind is .Str && !tok.escaped {
+        lex.cur_extra = lex.source[tok.span.start..tok.span.end].clone()
+        lex.cur_str = lex.source[(tok.span.start + 1)..(tok.span.end - 1)].clone()
     }
-    let start = lex.pos
-    let b = lex.source.byte(start)
-    if b == '"' || b == '\'' {
-        lex.pos += 1
-        let inner_start = lex.pos
-        let closed = false
-        while lex.pos < lex.len {
-            if lex.source.byte(lex.pos) == b {
-                closed = true
-                break
-            }
-            lex.pos += 1
-        }
-        let inner_end = lex.pos
-        if closed {
-            lex.pos += 1
-        } else {
-            push_error(mut lex, "unterminated JSX string literal", start, lex.pos)
-        }
-        lex.cur_extra = lex.source[start..lex.pos].clone()
-        lex.cur_str = decode_jsx_entities(lex.source[inner_start..inner_end])
-        return make_token(.Str, Span.new(start, lex.pos), nl, false)
-    }
-    lex.next_token()
+    tok
 }
 
-/// Extend an already-scanned JSX identifier across `-` segments (e.g. `data-testid`).
-pub fn Lexer.continue_jsx_ident(mut lex: Lexer, tok: Token) -> Token {
-    let n = lex.len
-    if lex.pos >= n || lex.source.byte(lex.pos) != '-' {
+priv fn continue_jsx_ident_lazy(mut lex: Lexer, tok: Token) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
+    let pos = lex.pos
+    if pos >= n || bytes[pos] != '-' {
         return tok
     }
-    while lex.pos < n {
-        let b = lex.source.byte(lex.pos)
+    while pos < n {
+        let b = bytes[pos]
         if b == '-' || is_ident_continue_ascii(b) {
-            lex.pos += 1
+            pos += 1
         } else if b >= 0x80u8 {
-            let dec = std.text.decode_char(lex.source, lex.pos)
+            let dec = std.text.decode_char(lex.source, pos)
             if is_unicode_id_continue(dec.c) {
-                lex.pos += dec.len
+                pos += dec.len
             } else {
                 break
             }
@@ -1173,23 +1482,33 @@ pub fn Lexer.continue_jsx_ident(mut lex: Lexer, tok: Token) -> Token {
             break
         }
     }
-    lex.cur_str = lex.source[tok.span.start..lex.pos].clone()
-    make_token(.Ident, Span.new(tok.span.start, lex.pos), tok.has_newline_before, false)
+    lex.pos = pos
+    make_token(.Ident, Span.new(tok.span.start, pos), tok.has_newline_before, false)
 }
 
+/// Extend an already-scanned JSX identifier across `-` segments (e.g. `data-testid`).
+pub fn Lexer.continue_jsx_ident(mut lex: Lexer, tok: Token) -> Token {
+    let next = continue_jsx_ident_lazy(mut lex, tok)
+    if next.span.end != tok.span.end {
+        lex.cur_str = lex.source[next.span.start..next.span.end].clone()
+    }
+    next
+}
+
+@cold
 priv fn decode_jsx_entities(raw: view str) -> str {
-    let n = raw.len()
-    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = raw
+    let n = bytes.len
+    let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
     while i < n {
-        let b = raw.byte(i)
+        let b = bytes[i]
         if b == '&' {
-            // Find `;` within a bounded window of 12 bytes
             let j = i + 1
             let limit = if i + 12 < n { i + 12 } else { n }
             let semi: Option<u64> = .None
             while j < limit {
-                let jb = raw.byte(j)
+                let jb = bytes[j]
                 if jb == ';' {
                     semi = .Some(j)
                     break
@@ -1228,18 +1547,19 @@ priv fn decode_jsx_entities(raw: view str) -> str {
 }
 
 priv fn parse_numeric_entity(ent: view str) -> Option<u32> {
-    let n = ent.len()
-    if n < 2 || ent.byte(0) != '#' {
+    let bytes: [u8] = ent
+    let n = bytes.len
+    if n < 2 || bytes[0] != '#' {
         return .None
     }
-    if ent.byte(1) == 'x' || ent.byte(1) == 'X' {
+    if bytes[1] == 'x' || bytes[1] == 'X' {
         if n < 3 {
             return .None
         }
         let val: u32 = 0
         let i: u64 = 2
         while i < n {
-            let b = ent.byte(i)
+            let b = bytes[i]
             if !is_hex_digit(b) || val > 0x10FFFF {
                 return .None
             }
@@ -1251,7 +1571,7 @@ priv fn parse_numeric_entity(ent: view str) -> Option<u32> {
         let val: u32 = 0
         let i: u64 = 1
         while i < n {
-            let b = ent.byte(i)
+            let b = bytes[i]
             if !is_ascii_digit(b) || val > 0x10FFFF {
                 return .None
             }
@@ -1263,235 +1583,256 @@ priv fn parse_numeric_entity(ent: view str) -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// Punctuators & Operators
+// Punctuators & Operators (Zero Speculative Bounds Checks for 1-Byte Tokens)
 // ---------------------------------------------------------------------------
 
-priv fn scan_punctuator(mut lex: Lexer, start: u64, b: u8, nl: bool) -> Token {
-    let n = lex.len
-    let b1: u8 = if start + 1 < n { lex.source.byte(start + 1) } else { 0u8 }
-    let b2: u8 = if start + 2 < n { lex.source.byte(start + 2) } else { 0u8 }
-    let b3: u8 = if start + 3 < n { lex.source.byte(start + 3) } else { 0u8 }
+priv fn scan_punctuator_lazy(mut lex: Lexer, start: u64, b: u8, nl: bool) -> Token {
+    let bytes: [u8] = lex.source
+    let n = bytes.len
 
     match b {
-        '(' => { lex.pos = start + 1; make_token(.LParen, Span.new(start, lex.pos), nl, false) },
-        ')' => { lex.pos = start + 1; make_token(.RParen, Span.new(start, lex.pos), nl, false) },
-        '{' => { lex.pos = start + 1; make_token(.LBrace, Span.new(start, lex.pos), nl, false) },
-        '}' => { lex.pos = start + 1; make_token(.RBrace, Span.new(start, lex.pos), nl, false) },
-        '[' => { lex.pos = start + 1; make_token(.LBrack, Span.new(start, lex.pos), nl, false) },
-        ']' => { lex.pos = start + 1; make_token(.RBrack, Span.new(start, lex.pos), nl, false) },
-        ';' => { lex.pos = start + 1; make_token(.Semicolon, Span.new(start, lex.pos), nl, false) },
-        ',' => { lex.pos = start + 1; make_token(.Comma, Span.new(start, lex.pos), nl, false) },
-        ':' => { lex.pos = start + 1; make_token(.Colon, Span.new(start, lex.pos), nl, false) },
-        '~' => { lex.pos = start + 1; make_token(.Tilde, Span.new(start, lex.pos), nl, false) },
-        '@' => { lex.pos = start + 1; make_token(.At, Span.new(start, lex.pos), nl, false) },
+        '(' => { lex.pos = start + 1; make_token(.LParen, Span.new(start, start + 1), nl, false) },
+        ')' => { lex.pos = start + 1; make_token(.RParen, Span.new(start, start + 1), nl, false) },
+        '{' => { lex.pos = start + 1; make_token(.LBrace, Span.new(start, start + 1), nl, false) },
+        '}' => { lex.pos = start + 1; make_token(.RBrace, Span.new(start, start + 1), nl, false) },
+        '[' => { lex.pos = start + 1; make_token(.LBrack, Span.new(start, start + 1), nl, false) },
+        ']' => { lex.pos = start + 1; make_token(.RBrack, Span.new(start, start + 1), nl, false) },
+        ';' => { lex.pos = start + 1; make_token(.Semicolon, Span.new(start, start + 1), nl, false) },
+        ',' => { lex.pos = start + 1; make_token(.Comma, Span.new(start, start + 1), nl, false) },
+        ':' => { lex.pos = start + 1; make_token(.Colon, Span.new(start, start + 1), nl, false) },
+        '~' => { lex.pos = start + 1; make_token(.Tilde, Span.new(start, start + 1), nl, false) },
+        '@' => { lex.pos = start + 1; make_token(.At, Span.new(start, start + 1), nl, false) },
         '.' => {
-            if b1 == '.' && b2 == '.' {
-                lex.pos = start + 3
-                make_token(.Dot3, Span.new(start, lex.pos), nl, false)
-            } else if is_ascii_digit(b1) {
-                scan_dot_number(mut lex, start, nl)
-            } else {
-                lex.pos = start + 1
-                make_token(.Dot, Span.new(start, lex.pos), nl, false)
-            }
-        },
-        '?' => {
-            if b1 == '?' {
-                if b2 == '=' {
+            if start + 1 < n {
+                let b1 = bytes[start + 1]
+                if b1 == '.' && start + 2 < n && bytes[start + 2] == '.' {
                     lex.pos = start + 3
-                    make_token(.Question2Eq, Span.new(start, lex.pos), nl, false)
-                } else {
-                    lex.pos = start + 2
-                    make_token(.Question2, Span.new(start, lex.pos), nl, false)
+                    return make_token(.Dot3, Span.new(start, start + 3), nl, false)
                 }
-            } else if b1 == '.' && !is_ascii_digit(b2) {
-                // `?.` is optional chaining ONLY when NOT followed by a decimal digit (`a?.5:0` is ternary!)
-                lex.pos = start + 2
-                make_token(.QuestionDot, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.Question, Span.new(start, lex.pos), nl, false)
+                if is_ascii_digit(b1) {
+                    return scan_dot_number_lazy(mut lex, start, nl)
+                }
             }
+            lex.pos = start + 1
+            make_token(.Dot, Span.new(start, start + 1), nl, false)
         },
         '=' => {
-            if b1 == '=' {
-                if b2 == '=' {
-                    lex.pos = start + 3
-                    make_token(.Eq3, Span.new(start, lex.pos), nl, false)
-                } else {
+            if start + 1 < n {
+                let b1 = bytes[start + 1]
+                if b1 == '=' {
+                    if start + 2 < n && bytes[start + 2] == '=' {
+                        lex.pos = start + 3
+                        return make_token(.Eq3, Span.new(start, start + 3), nl, false)
+                    }
                     lex.pos = start + 2
-                    make_token(.Eq2, Span.new(start, lex.pos), nl, false)
+                    return make_token(.Eq2, Span.new(start, start + 2), nl, false)
                 }
-            } else if b1 == '>' {
-                lex.pos = start + 2
-                make_token(.Arrow, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.Eq, Span.new(start, lex.pos), nl, false)
+                if b1 == '>' {
+                    lex.pos = start + 2
+                    return make_token(.Arrow, Span.new(start, start + 2), nl, false)
+                }
             }
+            lex.pos = start + 1
+            make_token(.Eq, Span.new(start, start + 1), nl, false)
+        },
+        '?' => {
+            if start + 1 < n {
+                let b1 = bytes[start + 1]
+                if b1 == '?' {
+                    if start + 2 < n && bytes[start + 2] == '=' {
+                        lex.pos = start + 3
+                        return make_token(.Question2Eq, Span.new(start, start + 3), nl, false)
+                    }
+                    lex.pos = start + 2
+                    return make_token(.Question2, Span.new(start, start + 2), nl, false)
+                }
+                if b1 == '.' {
+                    let b2: u8 = if start + 2 < n { bytes[start + 2] } else { 0u8 }
+                    if !is_ascii_digit(b2) {
+                        lex.pos = start + 2
+                        return make_token(.QuestionDot, Span.new(start, start + 2), nl, false)
+                    }
+                }
+            }
+            lex.pos = start + 1
+            make_token(.Question, Span.new(start, start + 1), nl, false)
         },
         '!' => {
-            if b1 == '=' {
-                if b2 == '=' {
+            if start + 1 < n && bytes[start + 1] == '=' {
+                if start + 2 < n && bytes[start + 2] == '=' {
                     lex.pos = start + 3
-                    make_token(.Neq2, Span.new(start, lex.pos), nl, false)
-                } else {
-                    lex.pos = start + 2
-                    make_token(.Neq, Span.new(start, lex.pos), nl, false)
+                    return make_token(.Neq2, Span.new(start, start + 3), nl, false)
                 }
-            } else {
-                lex.pos = start + 1
-                make_token(.Bang, Span.new(start, lex.pos), nl, false)
+                lex.pos = start + 2
+                return make_token(.Neq, Span.new(start, start + 2), nl, false)
             }
+            lex.pos = start + 1
+            make_token(.Bang, Span.new(start, start + 1), nl, false)
         },
         '<' => {
-            if b1 == '<' {
-                if b2 == '=' {
-                    lex.pos = start + 3
-                    make_token(.ShiftLeftEq, Span.new(start, lex.pos), nl, false)
-                } else {
+            if start + 1 < n {
+                let b1 = bytes[start + 1]
+                if b1 == '<' {
+                    if start + 2 < n && bytes[start + 2] == '=' {
+                        lex.pos = start + 3
+                        return make_token(.ShiftLeftEq, Span.new(start, start + 3), nl, false)
+                    }
                     lex.pos = start + 2
-                    make_token(.ShiftLeft, Span.new(start, lex.pos), nl, false)
+                    return make_token(.ShiftLeft, Span.new(start, start + 2), nl, false)
                 }
-            } else if b1 == '=' {
-                lex.pos = start + 2
-                make_token(.LtEq, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.LAngle, Span.new(start, lex.pos), nl, false)
+                if b1 == '=' {
+                    lex.pos = start + 2
+                    return make_token(.LtEq, Span.new(start, start + 2), nl, false)
+                }
             }
+            lex.pos = start + 1
+            make_token(.LAngle, Span.new(start, start + 1), nl, false)
         },
         '>' => {
-            if b1 == '>' {
-                if b2 == '>' {
-                    if b3 == '=' {
-                        lex.pos = start + 4
-                        make_token(.ShiftRight3Eq, Span.new(start, lex.pos), nl, false)
-                    } else {
-                        lex.pos = start + 3
-                        make_token(.ShiftRight3, Span.new(start, lex.pos), nl, false)
+            if start + 1 < n {
+                let b1 = bytes[start + 1]
+                if b1 == '>' {
+                    if start + 2 < n {
+                        let b2 = bytes[start + 2]
+                        if b2 == '>' {
+                            if start + 3 < n && bytes[start + 3] == '=' {
+                                lex.pos = start + 4
+                                return make_token(.ShiftRight3Eq, Span.new(start, start + 4), nl, false)
+                            }
+                            lex.pos = start + 3
+                            return make_token(.ShiftRight3, Span.new(start, start + 3), nl, false)
+                        }
+                        if b2 == '=' {
+                            lex.pos = start + 3
+                            return make_token(.ShiftRightEq, Span.new(start, start + 3), nl, false)
+                        }
                     }
-                } else if b2 == '=' {
-                    lex.pos = start + 3
-                    make_token(.ShiftRightEq, Span.new(start, lex.pos), nl, false)
-                } else {
                     lex.pos = start + 2
-                    make_token(.ShiftRight, Span.new(start, lex.pos), nl, false)
+                    return make_token(.ShiftRight, Span.new(start, start + 2), nl, false)
                 }
-            } else if b1 == '=' {
-                lex.pos = start + 2
-                make_token(.GtEq, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.RAngle, Span.new(start, lex.pos), nl, false)
+                if b1 == '=' {
+                    lex.pos = start + 2
+                    return make_token(.GtEq, Span.new(start, start + 2), nl, false)
+                }
             }
+            lex.pos = start + 1
+            make_token(.RAngle, Span.new(start, start + 1), nl, false)
         },
         '+' => {
-            if b1 == '+' {
-                lex.pos = start + 2
-                make_token(.Plus2, Span.new(start, lex.pos), nl, false)
-            } else if b1 == '=' {
-                lex.pos = start + 2
-                make_token(.PlusEq, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.Plus, Span.new(start, lex.pos), nl, false)
+            if start + 1 < n {
+                let b1 = bytes[start + 1]
+                if b1 == '+' {
+                    lex.pos = start + 2
+                    return make_token(.Plus2, Span.new(start, start + 2), nl, false)
+                }
+                if b1 == '=' {
+                    lex.pos = start + 2
+                    return make_token(.PlusEq, Span.new(start, start + 2), nl, false)
+                }
             }
+            lex.pos = start + 1
+            make_token(.Plus, Span.new(start, start + 1), nl, false)
         },
         '-' => {
-            if b1 == '-' {
-                lex.pos = start + 2
-                make_token(.Minus2, Span.new(start, lex.pos), nl, false)
-            } else if b1 == '=' {
-                lex.pos = start + 2
-                make_token(.MinusEq, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.Minus, Span.new(start, lex.pos), nl, false)
+            if start + 1 < n {
+                let b1 = bytes[start + 1]
+                if b1 == '-' {
+                    lex.pos = start + 2
+                    return make_token(.Minus2, Span.new(start, start + 2), nl, false)
+                }
+                if b1 == '=' {
+                    lex.pos = start + 2
+                    return make_token(.MinusEq, Span.new(start, start + 2), nl, false)
+                }
             }
+            lex.pos = start + 1
+            make_token(.Minus, Span.new(start, start + 1), nl, false)
         },
         '*' => {
-            if b1 == '*' {
-                if b2 == '=' {
-                    lex.pos = start + 3
-                    make_token(.Star2Eq, Span.new(start, lex.pos), nl, false)
-                } else {
+            if start + 1 < n {
+                let b1 = bytes[start + 1]
+                if b1 == '*' {
+                    if start + 2 < n && bytes[start + 2] == '=' {
+                        lex.pos = start + 3
+                        return make_token(.Star2Eq, Span.new(start, start + 3), nl, false)
+                    }
                     lex.pos = start + 2
-                    make_token(.Star2, Span.new(start, lex.pos), nl, false)
+                    return make_token(.Star2, Span.new(start, start + 2), nl, false)
                 }
-            } else if b1 == '=' {
-                lex.pos = start + 2
-                make_token(.StarEq, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.Star, Span.new(start, lex.pos), nl, false)
+                if b1 == '=' {
+                    lex.pos = start + 2
+                    return make_token(.StarEq, Span.new(start, start + 2), nl, false)
+                }
             }
+            lex.pos = start + 1
+            make_token(.Star, Span.new(start, start + 1), nl, false)
         },
         '/' => {
-            if b1 == '=' {
+            if start + 1 < n && bytes[start + 1] == '=' {
                 lex.pos = start + 2
-                make_token(.SlashEq, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.Slash, Span.new(start, lex.pos), nl, false)
+                return make_token(.SlashEq, Span.new(start, start + 2), nl, false)
             }
+            lex.pos = start + 1
+            make_token(.Slash, Span.new(start, start + 1), nl, false)
         },
         '%' => {
-            if b1 == '=' {
+            if start + 1 < n && bytes[start + 1] == '=' {
                 lex.pos = start + 2
-                make_token(.PercentEq, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.Percent, Span.new(start, lex.pos), nl, false)
+                return make_token(.PercentEq, Span.new(start, start + 2), nl, false)
             }
+            lex.pos = start + 1
+            make_token(.Percent, Span.new(start, start + 1), nl, false)
         },
         '&' => {
-            if b1 == '&' {
-                if b2 == '=' {
-                    lex.pos = start + 3
-                    make_token(.Amp2Eq, Span.new(start, lex.pos), nl, false)
-                } else {
+            if start + 1 < n {
+                let b1 = bytes[start + 1]
+                if b1 == '&' {
+                    if start + 2 < n && bytes[start + 2] == '=' {
+                        lex.pos = start + 3
+                        return make_token(.Amp2Eq, Span.new(start, start + 3), nl, false)
+                    }
                     lex.pos = start + 2
-                    make_token(.Amp2, Span.new(start, lex.pos), nl, false)
+                    return make_token(.Amp2, Span.new(start, start + 2), nl, false)
                 }
-            } else if b1 == '=' {
-                lex.pos = start + 2
-                make_token(.AmpEq, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.Amp, Span.new(start, lex.pos), nl, false)
+                if b1 == '=' {
+                    lex.pos = start + 2
+                    return make_token(.AmpEq, Span.new(start, start + 2), nl, false)
+                }
             }
+            lex.pos = start + 1
+            make_token(.Amp, Span.new(start, start + 1), nl, false)
         },
         '|' => {
-            if b1 == '|' {
-                if b2 == '=' {
-                    lex.pos = start + 3
-                    make_token(.Pipe2Eq, Span.new(start, lex.pos), nl, false)
-                } else {
+            if start + 1 < n {
+                let b1 = bytes[start + 1]
+                if b1 == '|' {
+                    if start + 2 < n && bytes[start + 2] == '=' {
+                        lex.pos = start + 3
+                        return make_token(.Pipe2Eq, Span.new(start, start + 3), nl, false)
+                    }
                     lex.pos = start + 2
-                    make_token(.Pipe2, Span.new(start, lex.pos), nl, false)
+                    return make_token(.Pipe2, Span.new(start, start + 2), nl, false)
                 }
-            } else if b1 == '=' {
-                lex.pos = start + 2
-                make_token(.PipeEq, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.Pipe, Span.new(start, lex.pos), nl, false)
+                if b1 == '=' {
+                    lex.pos = start + 2
+                    return make_token(.PipeEq, Span.new(start, start + 2), nl, false)
+                }
             }
+            lex.pos = start + 1
+            make_token(.Pipe, Span.new(start, start + 1), nl, false)
         },
         '^' => {
-            if b1 == '=' {
+            if start + 1 < n && bytes[start + 1] == '=' {
                 lex.pos = start + 2
-                make_token(.CaretEq, Span.new(start, lex.pos), nl, false)
-            } else {
-                lex.pos = start + 1
-                make_token(.Caret, Span.new(start, lex.pos), nl, false)
+                return make_token(.CaretEq, Span.new(start, start + 2), nl, false)
             }
+            lex.pos = start + 1
+            make_token(.Caret, Span.new(start, start + 1), nl, false)
         },
         _ => {
             lex.pos = start + 1
-            push_error(mut lex, "unexpected character in source", start, lex.pos)
-            make_token(.Invalid, Span.new(start, lex.pos), nl, false)
+            push_error(mut lex, "unexpected character in source", start, start + 1)
+            make_token(.Invalid, Span.new(start, start + 1), nl, false)
         },
     }
 }

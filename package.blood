@@ -5,7 +5,7 @@
 /// `crates/oxc_parser`; MIT License).
 Package {
     name: "oxc_parser"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

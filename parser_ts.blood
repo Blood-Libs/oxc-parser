@@ -64,7 +64,12 @@ priv fn parse_ts_type_params(mut p: Parser) -> Vec<TypeParamId> {
     let open = p.tok.span
     p_re_lex_left_angle(mut p)
     let _ = p_expect(mut p, .LAngle)
-    let params: Vec<TypeParamId> = []
+    p_re_lex_right_angle(mut p)
+    if p_at(p, .RAngle) {
+        p_advance(mut p)
+        return []
+    }
+    let params: Vec<TypeParamId> = Vec.with_capacity<TypeParamId>(1)
     while !p_at(p, .Eof) {
         p_re_lex_right_angle(mut p)
         if p_at(p, .RAngle) {
@@ -138,7 +143,12 @@ priv fn parse_ts_type_arguments(mut p: Parser) -> Vec<TypeId> {
     let open = p.tok.span
     p_re_lex_left_angle(mut p)
     let _ = p_expect(mut p, .LAngle)
-    let args: Vec<TypeId> = []
+    p_re_lex_right_angle(mut p)
+    if p_at(p, .RAngle) {
+        p_advance(mut p)
+        return []
+    }
+    let args: Vec<TypeId> = Vec.with_capacity<TypeId>(2)
     while !p_at(p, .Eof) {
         p_re_lex_right_angle(mut p)
         if p_at(p, .RAngle) {
@@ -163,7 +173,8 @@ priv fn parse_ts_type_arguments(mut p: Parser) -> Vec<TypeId> {
 priv fn parse_ts_entity_name(mut p: Parser) -> TsEntityName {
     let start = p_start(p)
     let first = p_parse_ident_name(mut p)
-    let parts: Vec<Ident> = [move first]
+    let parts: Vec<Ident> = Vec.with_capacity<Ident>(1)
+    parts.push(move first)
     while p_eat(mut p, .Dot) {
         parts.push(p_parse_ident_name(mut p))
     }
@@ -435,29 +446,31 @@ priv fn parse_ts_primary_type(mut p: Parser) -> TypeId {
         .True => { p_advance(mut p); p.arena.alloc_type(.LitBool(true), sp) },
         .False => { p_advance(mut p); p.arena.alloc_type(.LitBool(false), sp) },
         .Str => {
-            let val = p.cur_str.clone()
-            let raw = p.cur_extra.clone()
+            let val = p_cur_str_value(p)
+            let raw = p_cur_raw(p)
             p_advance(mut p)
             p.arena.alloc_type(.LitStr { value: move val, raw: move raw }, sp)
         },
         .Number => {
-            let raw = p.cur_str.clone()
+            let raw = p_cur_raw(p)
             p_advance(mut p)
             p.arena.alloc_type(.LitNum(move raw), sp)
         },
         .BigInt => {
-            let raw = p.cur_str.clone()
+            let raw = p_cur_raw(p)
             p_advance(mut p)
             p.arena.alloc_type(.LitBigInt(move raw), sp)
         },
         .Minus => {
             p_advance(mut p)
             if p_at(p, .Number) {
-                let raw = "-${p.cur_str}"
+                let num_txt = p_cur_raw(p)
+                let raw = "-$num_txt"
                 p_advance(mut p)
                 p.arena.alloc_type(.LitNum(move raw), p_end_span(p, start))
             } else if p_at(p, .BigInt) {
-                let raw = "-${p.cur_str}"
+                let bi_txt = p_cur_raw(p)
+                let raw = "-$bi_txt"
                 p_advance(mut p)
                 p.arena.alloc_type(.LitBigInt(move raw), p_end_span(p, start))
             } else {
@@ -466,10 +479,10 @@ priv fn parse_ts_primary_type(mut p: Parser) -> TypeId {
             }
         },
         .NoSubstitutionTemplate => {
-            let raw = p.cur_extra.clone()
-            let cooked: Option<str> = if p.cur_cooked_ok { .Some(p.cur_str.clone()) } else { .None }
+            let (raw, cooked, _) = p_cur_template_parts(p)
             p_advance(mut p)
-            let quasis: Vec<TemplateElem> = [TemplateElem { raw: move raw, cooked: move cooked, tail: true, span: sp }]
+            let quasis: Vec<TemplateElem> = Vec.with_capacity<TemplateElem>(1)
+            quasis.push(TemplateElem { raw: move raw, cooked: move cooked, tail: true, span: sp })
             p.arena.alloc_type(.TemplateLit { quasis: move quasis, types: [] }, sp)
         },
         .TemplateHead => parse_ts_template_lit_type(mut p),
@@ -487,7 +500,9 @@ priv fn parse_ts_primary_type(mut p: Parser) -> TypeId {
         .Const => {
             // TypeScript `as const` / `<const>expr` const assertion type reference
             p_advance(mut p)
-            let name = TsEntityName { parts: [Ident { name: "const", span: sp }], span: sp }
+            let parts: Vec<Ident> = Vec.with_capacity<Ident>(1)
+            parts.push(Ident { name: "const", span: sp })
+            let name = TsEntityName { parts: move parts, span: sp }
             p.arena.alloc_type(.TypeRef { name: move name, type_args: .None }, sp)
         },
         .Typeof => parse_ts_type_query(mut p),
@@ -512,10 +527,9 @@ priv fn parse_ts_primary_type(mut p: Parser) -> TypeId {
 
 priv fn parse_ts_template_lit_type(mut p: Parser) -> TypeId {
     let start = p_start(p)
-    let quasis: Vec<TemplateElem> = []
-    let types: Vec<TypeId> = []
-    let raw0 = p.cur_extra.clone()
-    let cooked0: Option<str> = if p.cur_cooked_ok { .Some(p.cur_str.clone()) } else { .None }
+    let quasis: Vec<TemplateElem> = Vec.with_capacity<TemplateElem>(3)
+    let types: Vec<TypeId> = Vec.with_capacity<TypeId>(2)
+    let (raw0, cooked0, _) = p_cur_template_parts(p)
     let sp0 = p.tok.span
     p_advance(mut p)
     quasis.push(TemplateElem { raw: move raw0, cooked: move cooked0, tail: false, span: sp0 })
@@ -532,8 +546,7 @@ priv fn parse_ts_template_lit_type(mut p: Parser) -> TypeId {
         }
         p_re_lex_template_tail(mut p)
         let is_tail = p_at(p, .TemplateTail)
-        let raw = p.cur_extra.clone()
-        let cooked: Option<str> = if p.cur_cooked_ok { .Some(p.cur_str.clone()) } else { .None }
+        let (raw, cooked, _) = p_cur_template_parts(p)
         let qsp = p.tok.span
         p_advance(mut p)
         quasis.push(TemplateElem { raw: move raw, cooked: move cooked, tail: is_tail, span: qsp })
@@ -614,7 +627,7 @@ priv fn parse_ts_import_type(mut p: Parser) -> TypeId {
     let open = p.tok.span
     let _ = p_expect(mut p, .LParen)
     let arg = if p_at(p, .Str) {
-        let s = p.cur_str.clone()
+        let s = p_cur_str_value(p)
         p_advance(mut p)
         s
     } else {
@@ -647,6 +660,9 @@ priv fn parse_ts_import_type(mut p: Parser) -> TypeId {
 // ---------------------------------------------------------------------------
 
 priv fn looks_like_mapped_type(mut p: Parser) -> bool {
+    if !(p.tok.kind is .Plus | .Minus | .Readonly | .LBrack) {
+        return false
+    }
     let cp = p_checkpoint(p)
     // Already positioned right after `{`
     if p_at(p, .Plus) || p_at(p, .Minus) {
@@ -983,7 +999,7 @@ priv fn parse_ts_enum_decl(mut p: Parser, start: u64, is_const: bool, declare: b
             let name_is_str = false
             let mname = if p_at(p, .Str) {
                 name_is_str = true
-                let s = p.cur_str.clone()
+                let s = p_cur_str_value(p)
                 p_advance(mut p)
                 s
             } else {
@@ -1040,8 +1056,8 @@ priv fn parse_ts_module_decl(mut p: Parser, start: u64, declare: bool) -> StmtId
     }
 
     let id: TsModuleName = if p_at(p, .Str) {
-        let val = p.cur_str.clone()
-        let raw = p.cur_extra.clone()
+        let val = p_cur_str_value(p)
+        let raw = p_cur_raw(p)
         let sp = p.tok.span
         p_advance(mut p)
         .Str { value: move val, raw: move raw, span: sp }

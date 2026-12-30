@@ -194,108 +194,237 @@ pub struct Token {
 }
 
 /// Create a token with default flags (`has_newline_before = false`, `escaped = false`).
+@inline
 pub fn Token.plain(kind: TokenKind, span: Span) -> Token {
     Token { kind, span, has_newline_before: false, escaped: false }
 }
 
 /// Internal constructor used by the lexer.
+@inline
 priv fn make_token(kind: TokenKind, span: Span, has_newline_before: bool, escaped: bool) -> Token {
     Token { kind, span, has_newline_before, escaped }
 }
 
-/// Look up whether an unescaped identifier matches a JS or TS keyword.
-pub fn keyword_from_str(word: str) -> TokenKind {
-    match word {
-        "as" => .As,
-        "do" => .Do,
-        "if" => .If,
-        "in" => .In,
-        "is" => .Is,
-        "of" => .Of,
-        "any" => .Any,
-        "for" => .For,
-        "get" => .Get,
-        "let" => .Let,
-        "new" => .New,
-        "out" => .Out,
-        "set" => .Set,
-        "try" => .Try,
-        "var" => .Var,
-        "case" => .Case,
-        "else" => .Else,
-        "enum" => .Enum,
-        "from" => .From,
-        "meta" => .Meta,
-        "null" => .Null,
-        "this" => .This,
-        "true" => .True,
-        "type" => .Type,
-        "void" => .Void,
-        "with" => .With,
-        "async" => .Async,
-        "await" => .Await,
-        "break" => .Break,
-        "catch" => .Catch,
-        "class" => .Class,
-        "const" => .Const,
-        "false" => .False,
-        "infer" => .Infer,
-        "keyof" => .Keyof,
-        "never" => .Never,
-        "super" => .Super,
-        "throw" => .Throw,
-        "using" => .Using,
-        "while" => .While,
-        "yield" => .Yield,
-        "assert" => .Assert,
-        "bigint" => .BigIntKw,
-        "delete" => .Delete,
-        "export" => .Export,
-        "global" => .Global,
-        "import" => .Import,
-        "module" => .Module,
-        "number" => .NumberKw,
-        "object" => .ObjectKw,
-        "public" => .Public,
-        "return" => .Return,
-        "static" => .Static,
-        "string" => .StringKw,
-        "switch" => .Switch,
-        "symbol" => .SymbolKw,
-        "target" => .Target,
-        "typeof" => .Typeof,
-        "unique" => .Unique,
-        "asserts" => .Asserts,
-        "boolean" => .BooleanKw,
-        "declare" => .Declare,
-        "default" => .Default,
-        "extends" => .Extends,
-        "finally" => .Finally,
-        "package" => .Package,
-        "private" => .Private,
-        "require" => .Require,
-        "unknown" => .Unknown,
-        "abstract" => .Abstract,
-        "accessor" => .Accessor,
-        "continue" => .Continue,
-        "debugger" => .Debugger,
-        "function" => .Function,
-        "override" => .Override,
-        "readonly" => .Readonly,
-        "interface" => .Interface,
-        "intrinsic" => .Intrinsic,
-        "namespace" => .Namespace,
-        "protected" => .Protected,
-        "satisfies" => .Satisfies,
-        "undefined" => .UndefinedKw,
-        "implements" => .Implements,
-        "instanceof" => .Instanceof,
-        "constructor" => .Constructor,
+/// Fast length + SWAR (`u32`/`u64`) keyword lookup directly over source UTF-8 bytes
+/// (zero string slicing, zero temporary `str` allocations/drops, zero loops).
+priv fn keyword_from_bytes(bytes: [u8], start: u64, len: u64) -> TokenKind {
+    if len < 2 || len > 11 || start + len > bytes.len {
+        return .Ident
+    }
+    let b0 = bytes[start]
+    if b0 < 'a' || b0 > 'z' {
+        return .Ident
+    }
+    let w = bytes[start..(start + len)]
+    match w.len {
+        2 => {
+            let v: u32 = (w[0].to_u32() << 8) | w[1].to_u32()
+            match v {
+                0x6173u32 => .As,
+                0x646fu32 => .Do,
+                0x6966u32 => .If,
+                0x696eu32 => .In,
+                0x6973u32 => .Is,
+                0x6f66u32 => .Of,
+                _ => .Ident,
+            }
+        },
+        3 => {
+            let v: u32 = (w[0].to_u32() << 16) | (w[1].to_u32() << 8) | w[2].to_u32()
+            match v {
+                0x616e79u32 => .Any,
+                0x666f72u32 => .For,
+                0x676574u32 => .Get,
+                0x6c6574u32 => .Let,
+                0x6e6577u32 => .New,
+                0x6f7574u32 => .Out,
+                0x736574u32 => .Set,
+                0x747279u32 => .Try,
+                0x766172u32 => .Var,
+                _ => .Ident,
+            }
+        },
+        4 => {
+            let v: u32 = (w[0].to_u32() << 24)
+                | (w[1].to_u32() << 16)
+                | (w[2].to_u32() << 8)
+                | w[3].to_u32()
+            match v {
+                0x63617365u32 => .Case,
+                0x656c7365u32 => .Else,
+                0x656e756du32 => .Enum,
+                0x66726f6du32 => .From,
+                0x6d657461u32 => .Meta,
+                0x6e756c6cu32 => .Null,
+                0x74686973u32 => .This,
+                0x74727565u32 => .True,
+                0x74797065u32 => .Type,
+                0x766f6964u32 => .Void,
+                0x77697468u32 => .With,
+                _ => .Ident,
+            }
+        },
+        5 => {
+            let v: u64 = (w[0].to_u64() << 32)
+                | (w[1].to_u64() << 24)
+                | (w[2].to_u64() << 16)
+                | (w[3].to_u64() << 8)
+                | w[4].to_u64()
+            match v {
+                0x6173796e63u64 => .Async,
+                0x6177616974u64 => .Await,
+                0x627265616bu64 => .Break,
+                0x636f6e7374u64 => .Const,
+                0x636c617373u64 => .Class,
+                0x6361746368u64 => .Catch,
+                0x66616c7365u64 => .False,
+                0x696e666572u64 => .Infer,
+                0x6b65796f66u64 => .Keyof,
+                0x6e65766572u64 => .Never,
+                0x7375706572u64 => .Super,
+                0x7468726f77u64 => .Throw,
+                0x7573696e67u64 => .Using,
+                0x7768696c65u64 => .While,
+                0x7969656c64u64 => .Yield,
+                _ => .Ident,
+            }
+        },
+        6 => {
+            let v: u64 = (w[0].to_u64() << 40)
+                | (w[1].to_u64() << 32)
+                | (w[2].to_u64() << 24)
+                | (w[3].to_u64() << 16)
+                | (w[4].to_u64() << 8)
+                | w[5].to_u64()
+            match v {
+                0x617373657274u64 => .Assert,
+                0x626967696e74u64 => .BigIntKw,
+                0x64656c657465u64 => .Delete,
+                0x6578706f7274u64 => .Export,
+                0x676c6f62616cu64 => .Global,
+                0x696d706f7274u64 => .Import,
+                0x6d6f64756c65u64 => .Module,
+                0x6e756d626572u64 => .NumberKw,
+                0x6f626a656374u64 => .ObjectKw,
+                0x7075626c6963u64 => .Public,
+                0x72657475726eu64 => .Return,
+                0x737472696e67u64 => .StringKw,
+                0x737461746963u64 => .Static,
+                0x737769746368u64 => .Switch,
+                0x73796d626f6cu64 => .SymbolKw,
+                0x747970656f66u64 => .Typeof,
+                0x746172676574u64 => .Target,
+                0x756e69717565u64 => .Unique,
+                _ => .Ident,
+            }
+        },
+        7 => {
+            let v: u64 = (w[0].to_u64() << 48)
+                | (w[1].to_u64() << 40)
+                | (w[2].to_u64() << 32)
+                | (w[3].to_u64() << 24)
+                | (w[4].to_u64() << 16)
+                | (w[5].to_u64() << 8)
+                | w[6].to_u64()
+            match v {
+                0x61737365727473u64 => .Asserts,
+                0x626f6f6c65616eu64 => .BooleanKw,
+                0x6465636c617265u64 => .Declare,
+                0x64656661756c74u64 => .Default,
+                0x657874656e6473u64 => .Extends,
+                0x66696e616c6c79u64 => .Finally,
+                0x70726976617465u64 => .Private,
+                0x7061636b616765u64 => .Package,
+                0x72657175697265u64 => .Require,
+                0x756e6b6e6f776eu64 => .Unknown,
+                _ => .Ident,
+            }
+        },
+        8 => {
+            let v: u64 = (w[0].to_u64() << 56)
+                | (w[1].to_u64() << 48)
+                | (w[2].to_u64() << 40)
+                | (w[3].to_u64() << 32)
+                | (w[4].to_u64() << 24)
+                | (w[5].to_u64() << 16)
+                | (w[6].to_u64() << 8)
+                | w[7].to_u64()
+            match v {
+                0x6162737472616374u64 => .Abstract,
+                0x6163636573736f72u64 => .Accessor,
+                0x636f6e74696e7565u64 => .Continue,
+                0x6465627567676572u64 => .Debugger,
+                0x66756e6374696f6eu64 => .Function,
+                0x6f76657272696465u64 => .Override,
+                0x726561646f6e6c79u64 => .Readonly,
+                _ => .Ident,
+            }
+        },
+        9 => {
+            let v: u64 = (w[0].to_u64() << 56)
+                | (w[1].to_u64() << 48)
+                | (w[2].to_u64() << 40)
+                | (w[3].to_u64() << 32)
+                | (w[4].to_u64() << 24)
+                | (w[5].to_u64() << 16)
+                | (w[6].to_u64() << 8)
+                | w[7].to_u64()
+            let b8 = w[8]
+            match v {
+                0x696e746572666163u64 => if b8 == 'e' { .Interface } else { .Ident },
+                0x696e7472696e7369u64 => if b8 == 'c' { .Intrinsic } else { .Ident },
+                0x6e616d6573706163u64 => if b8 == 'e' { .Namespace } else { .Ident },
+                0x70726f7465637465u64 => if b8 == 'd' { .Protected } else { .Ident },
+                0x7361746973666965u64 => if b8 == 's' { .Satisfies } else { .Ident },
+                0x756e646566696e65u64 => if b8 == 'd' { .UndefinedKw } else { .Ident },
+                _ => .Ident,
+            }
+        },
+        10 => {
+            let v: u64 = (w[0].to_u64() << 56)
+                | (w[1].to_u64() << 48)
+                | (w[2].to_u64() << 40)
+                | (w[3].to_u64() << 32)
+                | (w[4].to_u64() << 24)
+                | (w[5].to_u64() << 16)
+                | (w[6].to_u64() << 8)
+                | w[7].to_u64()
+            if v == 0x696d706c656d656eu64 && w[8] == 't' && w[9] == 's' {
+                .Implements
+            } else if v == 0x696e7374616e6365u64 && w[8] == 'o' && w[9] == 'f' {
+                .Instanceof
+            } else {
+                .Ident
+            }
+        },
+        11 => {
+            let v: u64 = (w[0].to_u64() << 56)
+                | (w[1].to_u64() << 48)
+                | (w[2].to_u64() << 40)
+                | (w[3].to_u64() << 32)
+                | (w[4].to_u64() << 24)
+                | (w[5].to_u64() << 16)
+                | (w[6].to_u64() << 8)
+                | w[7].to_u64()
+            if v == 0x636f6e7374727563u64 && w[8] == 't' && w[9] == 'o' && w[10] == 'r' {
+                .Constructor
+            } else {
+                .Ident
+            }
+        },
         _ => .Ident,
     }
 }
 
+/// Look up whether an unescaped identifier matches a JS or TS keyword.
+@inline
+pub fn keyword_from_str(word: str) -> TokenKind {
+    let bytes: [u8] = word
+    keyword_from_bytes(bytes, 0, bytes.len)
+}
+
 /// True if `k` is an ECMAScript hard-reserved keyword (cannot be used as a normal identifier).
+@inline
 pub fn TokenKind.is_reserved_keyword(k: TokenKind) -> bool {
     k is .Break
         | .Case
@@ -336,6 +465,7 @@ pub fn TokenKind.is_reserved_keyword(k: TokenKind) -> bool {
 }
 
 /// True if `k` is any contextual keyword (JS or TS).
+@inline
 pub fn TokenKind.is_contextual_keyword(k: TokenKind) -> bool {
     k is .Implements
         | .Interface
@@ -389,16 +519,19 @@ pub fn TokenKind.is_contextual_keyword(k: TokenKind) -> bool {
 }
 
 /// True if `k` can appear as an `IdentifierName` (property name, member access, JSX tag/attr).
+@inline
 pub fn TokenKind.is_identifier_name(k: TokenKind) -> bool {
     k is .Ident || k.is_reserved_keyword() || k.is_contextual_keyword()
 }
 
 /// True if `k` can be used as an identifier (not a hard-reserved keyword).
+@inline
 pub fn TokenKind.is_identifier(k: TokenKind) -> bool {
     k is .Ident || k.is_contextual_keyword()
 }
 
 /// True if `k` is a valid `IdentifierReference` given `[Yield]` and `[Await]` grammar flags.
+@inline
 priv fn is_ident_ref_kind(k: TokenKind, in_yield: bool, in_await: bool) -> bool {
     if k is .Yield {
         return !in_yield
@@ -410,11 +543,13 @@ priv fn is_ident_ref_kind(k: TokenKind, in_yield: bool, in_await: bool) -> bool 
 }
 
 /// True if `k` is a valid `BindingIdentifier` (allows contextual keywords).
+@inline
 pub fn TokenKind.is_binding_identifier(k: TokenKind) -> bool {
     k.is_identifier()
 }
 
 /// True if `k` is an assignment operator (`=`, `+=`, `??=`, etc.).
+@inline
 pub fn TokenKind.is_assignment_op(k: TokenKind) -> bool {
     k is .Eq
         | .PlusEq

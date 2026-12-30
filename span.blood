@@ -44,36 +44,43 @@ pub fn SourceType.from_path(path: str) -> SourceType {
 }
 
 /// True when TypeScript syntax is enabled (`Ts`, `Tsx`, `Dts`).
+@inline
 pub fn SourceType.is_typescript(st: SourceType) -> bool {
     st is .Ts | .Tsx | .Dts
 }
 
 /// True when JavaScript without TypeScript syntax (`Js`, `Mjs`, `Cjs`, `Jsx`).
+@inline
 pub fn SourceType.is_javascript(st: SourceType) -> bool {
     !st.is_typescript()
 }
 
 /// True when parsing an ambient `.d.ts` declaration file.
+@inline
 pub fn SourceType.is_typescript_definition(st: SourceType) -> bool {
     st is .Dts
 }
 
 /// True when JSX syntax is enabled (`Jsx`, `Tsx`).
+@inline
 pub fn SourceType.is_jsx(st: SourceType) -> bool {
     st is .Jsx | .Tsx
 }
 
 /// True when ES module syntax (`import`/`export`) is treated as module mode.
+@inline
 pub fn SourceType.is_module(st: SourceType) -> bool {
     st is .Mjs | .Jsx | .Ts | .Tsx | .Dts
 }
 
 /// True when CommonJS mode (`.cjs`), allowing top-level `return`.
+@inline
 pub fn SourceType.is_commonjs(st: SourceType) -> bool {
     st is .Cjs
 }
 
 /// True when classic script mode (`.js`).
+@inline
 pub fn SourceType.is_script(st: SourceType) -> bool {
     st is .Js
 }
@@ -95,16 +102,19 @@ pub struct Span {
 }
 
 /// Construct a span from `[start, end)`.
+@inline
 pub fn Span.new(start: u64, end: u64) -> Span {
     Span { start, end }
 }
 
 /// Construct a zero-width span at byte `offset`.
+@inline
 pub fn Span.empty(offset: u64) -> Span {
     Span { start: offset, end: offset }
 }
 
 /// Merge two spans covering from `a.start` to `b.end`.
+@inline
 pub fn Span.merge(a: Span, b: Span) -> Span {
     let s = if a.start < b.start { a.start } else { b.start }
     let e = if a.end > b.end { a.end } else { b.end }
@@ -112,11 +122,13 @@ pub fn Span.merge(a: Span, b: Span) -> Span {
 }
 
 /// Length of the span in bytes.
+@inline
 pub fn Span.len(sp: Span) -> u64 {
     if sp.end >= sp.start { sp.end - sp.start } else { 0 }
 }
 
 /// True when `start == end`.
+@inline
 pub fn Span.is_empty(sp: Span) -> bool {
     sp.start >= sp.end
 }
@@ -146,22 +158,24 @@ pub struct LineIndex {
 
 /// Build a line-offset index for `source`, handling `\n`, `\r\n`, `\r`, LS (U+2028), and PS (U+2029).
 pub fn LineIndex.build(source: str) -> LineIndex {
-    let starts: Vec<u64> = [0u64]
-    let n = source.len()
+    let bytes: [u8] = source
+    let n = bytes.len
+    let starts: Vec<u64> = Vec.with_capacity<u64>(n / 40 + 4)
+    starts.push(0u64)
     let i: u64 = 0
     while i < n {
-        let b = source.byte(i)
+        let b = bytes[i]
         if b == '\n' {
             i += 1
             starts.push(i)
         } else if b == '\r' {
             i += 1
-            if i < n && source.byte(i) == '\n' {
+            if i < n && bytes[i] == '\n' {
                 i += 1
             }
             starts.push(i)
-        } else if b == 0xE2u8 && i + 2 < n && source.byte(i + 1) == 0x80u8 {
-            let b2 = source.byte(i + 2)
+        } else if b == 0xE2u8 && i + 2 < n && bytes[i + 1] == 0x80u8 {
+            let b2 = bytes[i + 2]
             if b2 == 0xA8u8 || b2 == 0xA9u8 {
                 i += 3
                 starts.push(i)
