@@ -95,23 +95,23 @@ blood lint
 ```
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.1` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `oxc-project/oxc` (`oxc_parser` 0.165.1) using identical fixtures, identical FNV-1a 64-bit output checksums (`14394244225588053360`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `oxc-project/oxc` (`oxc_parser` 0.165.1) using identical fixtures, identical FNV-1a 64-bit output checksums (`14394244225588053360`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Lex and parse 204 KiB of TypeScript + JSX/TSX + ES2024 source (868 top-level statements) with 0 errors and fold every statement kind and exact byte `(start, end)` span.
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
 | **Native x86_64 speed** (median, 15 ABBA) | 0.902 ms/call | 1.141 ms/call | **Blood 1.26× faster** |
-| **`v0.1.0` → `v0.2.0` speedup** | `1.709 ms` → **`0.902 ms`** | — | **1.89× faster** (2.00× in WASM) |
+| **`v0.1.0` → `v0.2.1` speedup** | `1.709 ms` → **`0.902 ms`** | — | **1.89× faster** (2.00× in WASM) |
 | **Native Peak RSS** (`/usr/bin/time -v`) | 8328 KiB | 4748 KiB | 75% |
 | **Native ELF binary** (stripped release) | 452.9 KiB | 1285.9 KiB | -65% |
 | **Release build time** (cold) | 6.2s | 35.5s | 5.7× faster Blood build |
 | **WASM32 speed** (Node V8, 0 host imports) | 1.615 ms/call | 0.954 ms/call | Rust 1.69× faster |
 | **WASM32 `speed` size** (raw / `gzip -9 -n`) | 343.4 KiB / **112.7 KiB** | 1023.8 KiB / 313.2 KiB | -64% gzip |
 | **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 173.5 KiB / **80.6 KiB** | 524.4 KiB / 217.5 KiB | -63% gzip |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=41 executed=41 passed=41 failed=0 skipped=0 refused=0` (0.97s) | — | 0 failed, 0 refused |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=42 executed=42 passed=42 failed=0 skipped=0 refused=0` (6.80s) | — | 0 failed, 0 refused |
 
 > **Honest note:** In `v0.2.0`, a zero-clone lazy lexer, 256B `ASCII_CLASS`, SWAR 85-keyword matching, and pre-sized `AstArena` delivered a **1.89× speedup** (`1.709 ms` → `0.902 ms`, **~226 MB/s** with `0 unsafe`!), beating Oxc Rust (**1.26× faster natively**) while cutting Blood RSS by 32% (`12.2 MB` → `8.3 MB`) and producing a 65% smaller ELF and 63% smaller `Oz` gzipped WASM (`80.6 KiB` vs `217.5 KiB`). Oxc Rust still leads in WASM32 speed (**1.69×**) and Peak RSS (`4.7 MB` via bumpalo arena).
 <!-- blood-libs:benchmarks:end -->
