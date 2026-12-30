@@ -367,3 +367,39 @@ test "ast_roundtrip_stress_js_ts_jsx" {
     assert r_tsx_m.is_ok()
 }
 
+test "estree json emits numeric Literal.value while preserving raw" {
+    let r64 = parse_path("const x=64;", "source.ts")
+    assert r64.is_ok()
+    let j64 = to_estree_json(r64)
+    assert j64.contains("\"type\":\"Literal\",\"start\":8,\"end\":10,\"value\":64,\"raw\":\"64\"")
+
+    let rf = parse_path("const a = 1.25; const b = 0x40; const c = 1_000; const d = 0b1010; const e = 0o755; const f = 1e5; const g = .5; const h = 1.; const z = 0;", "nums.ts")
+    assert rf.is_ok()
+    let jf = to_estree_json(rf)
+    assert jf.contains("\"value\":1.25,\"raw\":\"1.25\"")
+    assert jf.contains("\"value\":64,\"raw\":\"0x40\"")
+    assert jf.contains("\"value\":1000,\"raw\":\"1_000\"")
+    assert jf.contains("\"value\":10,\"raw\":\"0b1010\"")
+    assert jf.contains("\"value\":493,\"raw\":\"0o755\"")
+    assert jf.contains("\"value\":100000,\"raw\":\"1e5\"")
+    assert jf.contains("\"value\":0.5,\"raw\":\".5\"")
+    assert jf.contains("\"value\":1,\"raw\":\"1.\"")
+    assert jf.contains("\"value\":0,\"raw\":\"0\"")
+
+    // Numeric object property keys also emit ESTree numeric value + raw
+    let ro = parse_path("const o = { 64: 1, 0x40: 2, 1_000: 3 };", "obj.ts")
+    assert ro.is_ok()
+    let jo = to_estree_json(ro)
+    assert jo.contains("\"value\":64,\"raw\":\"64\"")
+    assert jo.contains("\"value\":64,\"raw\":\"0x40\"")
+    assert jo.contains("\"value\":1000,\"raw\":\"1_000\"")
+
+    // Serialized ESTree JSON must always parse cleanly as valid JSON
+    let valid_json: bool = try {
+        let _ = std.json.decode_value_bytes(jf, std.json.MAX_VALUE_DEPTH)?
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert valid_json
+}
+
+

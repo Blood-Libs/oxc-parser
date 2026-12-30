@@ -1,7 +1,7 @@
 # `oxc_parser` (Blood)
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/oxc-parser@v0.2.0 --name oxc_parser` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/oxc-parser@v0.2.1 --name oxc_parser` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure-Blood (`v0.0.26`) JavaScript (ECMAScript 2024), TypeScript, and JSX/TSX lexer, parser, typed arena AST, ESTree JSON serializer, and pretty-printer/minifier — inspired by [`oxc-project/oxc`](https://github.com/oxc-project/oxc) (`crates/oxc_span`, `crates/oxc_ast`, `crates/oxc_parser`).

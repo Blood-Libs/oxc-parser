@@ -26,6 +26,26 @@ priv fn j_bool(mut out: std.bytes.Bytes, b: bool) {
     out.push_str(if b { "true" } else { "false" })
 }
 
+priv fn j_num(mut out: std.bytes.Bytes, v: f64) {
+    if !v.is_finite() {
+        out.push_str("null")
+        return
+    }
+    if v == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    if v >= -9007199254740991.0 && v <= 9007199254740991.0 {
+        let iv: i64 = v.to_i64()
+        if iv.to_f64() == v {
+            out.push_i64(iv)
+            return
+        }
+    }
+    let s: str = "$v"
+    out.push_str(s)
+}
+
 priv fn j_key(mut out: std.bytes.Bytes, k: str) {
     out.push_byte('"')
     out.push_str(k)
@@ -131,8 +151,10 @@ priv fn j_prop_key(mut out: std.bytes.Bytes, arena: AstArena, key: PropKey) {
             j_str(mut out, raw)
             out.push_byte('}')
         },
-        .Num { raw, span, .. } => {
+        .Num { raw, value, span } => {
             j_open_node(mut out, "Literal", span)
+            out.push_str(",\"value\":")
+            j_num(mut out, value)
             out.push_str(",\"raw\":")
             j_str(mut out, raw)
             out.push_byte('}')
@@ -829,8 +851,10 @@ priv fn write_expr_json(mut out: std.bytes.Bytes, arena: AstArena, eid: ExprId) 
             j_bool(mut out, b)
             out.push_byte('}')
         },
-        .NumLit { raw, .. } => {
+        .NumLit { raw, value } => {
             j_open_node(mut out, "Literal", sp)
+            out.push_str(",\"value\":")
+            j_num(mut out, value)
             out.push_str(",\"raw\":")
             j_str(mut out, raw)
             out.push_byte('}')
