@@ -1,0 +1,1838 @@
+/// ESTree / TSESTree-compatible JSON serializer for the typed `oxc_parser` AST arena.
+namespace oxc_parser
+
+/// Serialize a parsed `ParseResult` AST into compact ESTree-compatible JSON.
+pub fn to_estree_json(result: ParseResult) -> str {
+    let out = std.bytes.Bytes.new()
+    write_program_json(mut out, result.program, result.arena)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Serialize a parsed `ParseResult` AST into pretty-printed (2-space indented) ESTree JSON.
+pub fn to_estree_json_pretty(result: ParseResult) -> str {
+    let compact = to_estree_json(result)
+    try { std.json.format_pretty(compact)? } catch { std.json.Bad { .. } => compact }
+}
+
+// ---------------------------------------------------------------------------
+// JSON Writing Helpers
+// ---------------------------------------------------------------------------
+
+priv fn j_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+priv fn j_bool(mut out: std.bytes.Bytes, b: bool) {
+    out.push_str(if b { "true" } else { "false" })
+}
+
+priv fn j_key(mut out: std.bytes.Bytes, k: str) {
+    out.push_byte('"')
+    out.push_str(k)
+    out.push_str("\":")
+}
+
+priv fn j_open_node(mut out: std.bytes.Bytes, node_type: str, sp: Span) {
+    out.push_str("{\"type\":\"")
+    out.push_str(node_type)
+    out.push_str("\",\"start\":")
+    out.push_u64(sp.start)
+    out.push_str(",\"end\":")
+    out.push_u64(sp.end)
+}
+
+priv fn j_ident(mut out: std.bytes.Bytes, id: Ident) {
+    j_open_node(mut out, "Identifier", id.span)
+    out.push_str(",\"name\":")
+    j_str(mut out, id.name)
+    out.push_byte('}')
+}
+
+priv fn j_opt_ident(mut out: std.bytes.Bytes, opt: Option<Ident>) {
+    match opt {
+        .Some(id) => j_ident(mut out, id),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn j_opt_expr(mut out: std.bytes.Bytes, arena: AstArena, opt: Option<ExprId>) {
+    match opt {
+        .Some(eid) => write_expr_json(mut out, arena, eid),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn j_opt_stmt(mut out: std.bytes.Bytes, arena: AstArena, opt: Option<StmtId>) {
+    match opt {
+        .Some(sid) => write_stmt_json(mut out, arena, sid),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn j_opt_type_ann(mut out: std.bytes.Bytes, arena: AstArena, opt: Option<TypeId>) {
+    match opt {
+        .Some(tid) => {
+            let tsp = arena.types[tid.id].span
+            j_open_node(mut out, "TSTypeAnnotation", tsp)
+            out.push_str(",\"typeAnnotation\":")
+            write_type_json(mut out, arena, tid)
+            out.push_byte('}')
+        },
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn j_opt_type_params(mut out: std.bytes.Bytes, arena: AstArena, opt: Option<Vec<TypeParamId>>) {
+    match opt {
+        .Some(tps) => {
+            out.push_str("{\"type\":\"TSTypeParameterDeclaration\",\"params\":[")
+            let i: u64 = 0
+            for tpid in tps {
+                if i > 0 { out.push_byte(',') }
+                write_type_param_json(mut out, arena, tpid)
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn j_opt_type_args(mut out: std.bytes.Bytes, arena: AstArena, opt: Option<Vec<TypeId>>) {
+    match opt {
+        .Some(targs) => {
+            out.push_str("{\"type\":\"TSTypeParameterInstantiation\",\"params\":[")
+            let i: u64 = 0
+            for tid in targs {
+                if i > 0 { out.push_byte(',') }
+                write_type_json(mut out, arena, tid)
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn j_prop_key(mut out: std.bytes.Bytes, arena: AstArena, key: PropKey) {
+    match key {
+        .Ident(id) => j_ident(mut out, id),
+        .PrivateIdent(id) => {
+            j_open_node(mut out, "PrivateIdentifier", id.span)
+            out.push_str(",\"name\":")
+            j_str(mut out, id.name)
+            out.push_byte('}')
+        },
+        .Str { value, raw, span } => {
+            j_open_node(mut out, "Literal", span)
+            out.push_str(",\"value\":")
+            j_str(mut out, value)
+            out.push_str(",\"raw\":")
+            j_str(mut out, raw)
+            out.push_byte('}')
+        },
+        .Num { raw, span, .. } => {
+            j_open_node(mut out, "Literal", span)
+            out.push_str(",\"raw\":")
+            j_str(mut out, raw)
+            out.push_byte('}')
+        },
+        .Computed(eid) => write_expr_json(mut out, arena, eid),
+    }
+}
+
+priv fn j_prop_key_is_computed(key: PropKey) -> bool {
+    key is .Computed(_)
+}
+
+priv fn j_entity_name(mut out: std.bytes.Bytes, name: TsEntityName) {
+    let n = name.parts.len()
+    if n == 0 {
+        out.push_str("null")
+        return
+    }
+    if n == 1 {
+        j_ident(mut out, name.parts[0])
+        return
+    }
+    write_qualified_name(mut out, name.parts, n - 1)
+}
+
+priv fn write_qualified_name(mut out: std.bytes.Bytes, parts: Vec<Ident>, idx: u64) {
+    if idx == 0 {
+        j_ident(mut out, parts[0])
+        return
+    }
+    let sp = Span.new(parts[0].span.start, parts[idx].span.end)
+    j_open_node(mut out, "TSQualifiedName", sp)
+    out.push_str(",\"left\":")
+    write_qualified_name(mut out, parts, idx - 1)
+    out.push_str(",\"right\":")
+    j_ident(mut out, parts[idx])
+    out.push_byte('}')
+}
+
+// ---------------------------------------------------------------------------
+// Program & Statements
+// ---------------------------------------------------------------------------
+
+priv fn write_program_json(mut out: std.bytes.Bytes, prog: Program, arena: AstArena) {
+    j_open_node(mut out, "Program", prog.span)
+    out.push_str(",\"sourceType\":")
+    j_str(mut out, prog.source_type.estree_kind())
+    if prog.hashbang is .Some(hb) {
+        out.push_str(",\"hashbang\":")
+        j_str(mut out, hb)
+    }
+    out.push_str(",\"directives\":[")
+    let di: u64 = 0
+    for d in prog.directives {
+        if di > 0 { out.push_byte(',') }
+        j_open_node(mut out, "ExpressionStatement", d.span)
+        out.push_str(",\"directive\":")
+        j_str(mut out, d.value)
+        out.push_byte('}')
+        di += 1
+    }
+    out.push_str("],\"body\":[")
+    let bi: u64 = 0
+    for sid in prog.body {
+        if bi > 0 { out.push_byte(',') }
+        write_stmt_json(mut out, arena, sid)
+        bi += 1
+    }
+    out.push_str("]}")
+}
+
+priv fn write_stmt_json(mut out: std.bytes.Bytes, arena: AstArena, sid: StmtId) {
+    let stmt = arena.stmts[sid.id]
+    let sp = stmt.span
+    match stmt.kind {
+        .Empty => {
+            j_open_node(mut out, "EmptyStatement", sp)
+            out.push_byte('}')
+        },
+        .Expr(eid) => {
+            j_open_node(mut out, "ExpressionStatement", sp)
+            out.push_str(",\"expression\":")
+            write_expr_json(mut out, arena, eid)
+            out.push_byte('}')
+        },
+        .Block(stmts) => {
+            j_open_node(mut out, "BlockStatement", sp)
+            out.push_str(",\"body\":[")
+            let i: u64 = 0
+            for s in stmts {
+                if i > 0 { out.push_byte(',') }
+                write_stmt_json(mut out, arena, s)
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .VarDecl { kind, decls, declare } => {
+            j_open_node(mut out, "VariableDeclaration", sp)
+            out.push_str(",\"kind\":")
+            j_str(mut out, kind.as_str())
+            out.push_str(",\"declare\":")
+            j_bool(mut out, declare)
+            out.push_str(",\"declarations\":[")
+            let i: u64 = 0
+            for d in decls {
+                if i > 0 { out.push_byte(',') }
+                j_open_node(mut out, "VariableDeclarator", d.span)
+                out.push_str(",\"id\":")
+                write_pat_json(mut out, arena, d.pat)
+                out.push_str(",\"definite\":")
+                j_bool(mut out, d.definite)
+                out.push_str(",\"init\":")
+                j_opt_expr(mut out, arena, d.init)
+                out.push_byte('}')
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .FuncDecl(f) => write_func_json(mut out, arena, "FunctionDeclaration", f),
+        .ClassDecl(c) => write_class_json(mut out, arena, "ClassDeclaration", c),
+        .If { cond, consequent, alternate } => {
+            j_open_node(mut out, "IfStatement", sp)
+            out.push_str(",\"test\":")
+            write_expr_json(mut out, arena, cond)
+            out.push_str(",\"consequent\":")
+            write_stmt_json(mut out, arena, consequent)
+            out.push_str(",\"alternate\":")
+            j_opt_stmt(mut out, arena, alternate)
+            out.push_byte('}')
+        },
+        .Switch { discriminant, cases } => {
+            j_open_node(mut out, "SwitchStatement", sp)
+            out.push_str(",\"discriminant\":")
+            write_expr_json(mut out, arena, discriminant)
+            out.push_str(",\"cases\":[")
+            let i: u64 = 0
+            for c in cases {
+                if i > 0 { out.push_byte(',') }
+                j_open_node(mut out, "SwitchCase", c.span)
+                out.push_str(",\"test\":")
+                j_opt_expr(mut out, arena, c.cond)
+                out.push_str(",\"consequent\":[")
+                let j: u64 = 0
+                for cs in c.consequent {
+                    if j > 0 { out.push_byte(',') }
+                    write_stmt_json(mut out, arena, cs)
+                    j += 1
+                }
+                out.push_str("]}")
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .While { cond, body } => {
+            j_open_node(mut out, "WhileStatement", sp)
+            out.push_str(",\"test\":")
+            write_expr_json(mut out, arena, cond)
+            out.push_str(",\"body\":")
+            write_stmt_json(mut out, arena, body)
+            out.push_byte('}')
+        },
+        .DoWhile { body, cond } => {
+            j_open_node(mut out, "DoWhileStatement", sp)
+            out.push_str(",\"body\":")
+            write_stmt_json(mut out, arena, body)
+            out.push_str(",\"test\":")
+            write_expr_json(mut out, arena, cond)
+            out.push_byte('}')
+        },
+        .For { init, cond, update, body } => {
+            j_open_node(mut out, "ForStatement", sp)
+            out.push_str(",\"init\":")
+            match init {
+                .None => out.push_str("null"),
+                .Some(.VarDecl(vs)) => write_stmt_json(mut out, arena, vs),
+                .Some(.Expr(ei)) => write_expr_json(mut out, arena, ei),
+            }
+            out.push_str(",\"test\":")
+            j_opt_expr(mut out, arena, cond)
+            out.push_str(",\"update\":")
+            j_opt_expr(mut out, arena, update)
+            out.push_str(",\"body\":")
+            write_stmt_json(mut out, arena, body)
+            out.push_byte('}')
+        },
+        .ForIn { left, right, body } => {
+            j_open_node(mut out, "ForInStatement", sp)
+            out.push_str(",\"left\":")
+            match left {
+                .VarDecl(vs) => write_stmt_json(mut out, arena, vs),
+                .Pat(pid) => write_pat_json(mut out, arena, pid),
+            }
+            out.push_str(",\"right\":")
+            write_expr_json(mut out, arena, right)
+            out.push_str(",\"body\":")
+            write_stmt_json(mut out, arena, body)
+            out.push_byte('}')
+        },
+        .ForOf { left, right, body, is_await } => {
+            j_open_node(mut out, "ForOfStatement", sp)
+            out.push_str(",\"await\":")
+            j_bool(mut out, is_await)
+            out.push_str(",\"left\":")
+            match left {
+                .VarDecl(vs) => write_stmt_json(mut out, arena, vs),
+                .Pat(pid) => write_pat_json(mut out, arena, pid),
+            }
+            out.push_str(",\"right\":")
+            write_expr_json(mut out, arena, right)
+            out.push_str(",\"body\":")
+            write_stmt_json(mut out, arena, body)
+            out.push_byte('}')
+        },
+        .Return(arg) => {
+            j_open_node(mut out, "ReturnStatement", sp)
+            out.push_str(",\"argument\":")
+            j_opt_expr(mut out, arena, arg)
+            out.push_byte('}')
+        },
+        .Break(label) => {
+            j_open_node(mut out, "BreakStatement", sp)
+            out.push_str(",\"label\":")
+            j_opt_ident(mut out, label)
+            out.push_byte('}')
+        },
+        .Continue(label) => {
+            j_open_node(mut out, "ContinueStatement", sp)
+            out.push_str(",\"label\":")
+            j_opt_ident(mut out, label)
+            out.push_byte('}')
+        },
+        .Throw(arg) => {
+            j_open_node(mut out, "ThrowStatement", sp)
+            out.push_str(",\"argument\":")
+            write_expr_json(mut out, arena, arg)
+            out.push_byte('}')
+        },
+        .Try { block, handler, finalizer } => {
+            j_open_node(mut out, "TryStatement", sp)
+            out.push_str(",\"block\":")
+            write_stmt_json(mut out, arena, block)
+            out.push_str(",\"handler\":")
+            match handler {
+                .None => out.push_str("null"),
+                .Some(h) => {
+                    j_open_node(mut out, "CatchClause", h.span)
+                    out.push_str(",\"param\":")
+                    match h.param {
+                        .Some(pid) => write_pat_json(mut out, arena, pid),
+                        .None => out.push_str("null"),
+                    }
+                    out.push_str(",\"body\":")
+                    write_stmt_json(mut out, arena, h.body)
+                    out.push_byte('}')
+                },
+            }
+            out.push_str(",\"finalizer\":")
+            j_opt_stmt(mut out, arena, finalizer)
+            out.push_byte('}')
+        },
+        .With { object, body } => {
+            j_open_node(mut out, "WithStatement", sp)
+            out.push_str(",\"object\":")
+            write_expr_json(mut out, arena, object)
+            out.push_str(",\"body\":")
+            write_stmt_json(mut out, arena, body)
+            out.push_byte('}')
+        },
+        .Labeled { label, body } => {
+            j_open_node(mut out, "LabeledStatement", sp)
+            out.push_str(",\"label\":")
+            j_ident(mut out, label)
+            out.push_str(",\"body\":")
+            write_stmt_json(mut out, arena, body)
+            out.push_byte('}')
+        },
+        .Debugger => {
+            j_open_node(mut out, "DebuggerStatement", sp)
+            out.push_byte('}')
+        },
+        .ImportDecl { specifiers, source, import_kind, attributes, .. } => {
+            j_open_node(mut out, "ImportDeclaration", sp)
+            out.push_str(",\"importKind\":")
+            j_str(mut out, if import_kind is .Type { "type" } else { "value" })
+            out.push_str(",\"specifiers\":[")
+            let i: u64 = 0
+            for spec in specifiers {
+                if i > 0 { out.push_byte(',') }
+                match spec {
+                    .Default { local, span } => {
+                        j_open_node(mut out, "ImportDefaultSpecifier", span)
+                        out.push_str(",\"local\":")
+                        j_ident(mut out, local)
+                        out.push_byte('}')
+                    },
+                    .Namespace { local, span } => {
+                        j_open_node(mut out, "ImportNamespaceSpecifier", span)
+                        out.push_str(",\"local\":")
+                        j_ident(mut out, local)
+                        out.push_byte('}')
+                    },
+                    .Named { imported, local, kind, span } => {
+                        j_open_node(mut out, "ImportSpecifier", span)
+                        out.push_str(",\"importKind\":")
+                        j_str(mut out, if kind is .Type { "type" } else { "value" })
+                        out.push_str(",\"imported\":")
+                        j_ident(mut out, imported)
+                        out.push_str(",\"local\":")
+                        j_ident(mut out, local)
+                        out.push_byte('}')
+                    },
+                }
+                i += 1
+            }
+            out.push_str("],\"source\":")
+            j_str(mut out, source)
+            out.push_str(",\"attributes\":[")
+            let ai: u64 = 0
+            for a in attributes {
+                if ai > 0 { out.push_byte(',') }
+                j_open_node(mut out, "ImportAttribute", a.span)
+                out.push_str(",\"key\":")
+                j_str(mut out, a.key)
+                out.push_str(",\"value\":")
+                j_str(mut out, a.value)
+                out.push_byte('}')
+                ai += 1
+            }
+            out.push_str("]}")
+        },
+        .ExportNamedDecl { declaration, specifiers, source, export_kind, .. } => {
+            j_open_node(mut out, "ExportNamedDeclaration", sp)
+            out.push_str(",\"exportKind\":")
+            j_str(mut out, if export_kind is .Type { "type" } else { "value" })
+            out.push_str(",\"declaration\":")
+            j_opt_stmt(mut out, arena, declaration)
+            out.push_str(",\"specifiers\":[")
+            let i: u64 = 0
+            for s in specifiers {
+                if i > 0 { out.push_byte(',') }
+                j_open_node(mut out, "ExportSpecifier", s.span)
+                out.push_str(",\"exportKind\":")
+                j_str(mut out, if s.kind is .Type { "type" } else { "value" })
+                out.push_str(",\"local\":")
+                j_ident(mut out, s.local)
+                out.push_str(",\"exported\":")
+                j_ident(mut out, s.exported)
+                out.push_byte('}')
+                i += 1
+            }
+            out.push_str("],\"source\":")
+            match source {
+                .Some(s) => j_str(mut out, s),
+                .None => out.push_str("null"),
+            }
+            out.push_byte('}')
+        },
+        .ExportDefaultDecl { declaration } => {
+            j_open_node(mut out, "ExportDefaultDeclaration", sp)
+            out.push_str(",\"declaration\":")
+            match declaration {
+                .Stmt(ds) => write_stmt_json(mut out, arena, ds),
+                .Expr(de) => write_expr_json(mut out, arena, de),
+            }
+            out.push_byte('}')
+        },
+        .ExportAllDecl { exported, source, export_kind, .. } => {
+            j_open_node(mut out, "ExportAllDeclaration", sp)
+            out.push_str(",\"exportKind\":")
+            j_str(mut out, if export_kind is .Type { "type" } else { "value" })
+            out.push_str(",\"exported\":")
+            j_opt_ident(mut out, exported)
+            out.push_str(",\"source\":")
+            j_str(mut out, source)
+            out.push_byte('}')
+        },
+        .TsInterfaceDecl { id, type_params, extends_list, body, declare } => {
+            j_open_node(mut out, "TSInterfaceDeclaration", sp)
+            out.push_str(",\"id\":")
+            j_ident(mut out, id)
+            out.push_str(",\"declare\":")
+            j_bool(mut out, declare)
+            out.push_str(",\"typeParameters\":")
+            j_opt_type_params(mut out, arena, type_params)
+            out.push_str(",\"extends\":[")
+            let ei: u64 = 0
+            for h in extends_list {
+                if ei > 0 { out.push_byte(',') }
+                j_open_node(mut out, "TSInterfaceHeritage", h.span)
+                out.push_str(",\"expression\":")
+                write_expr_json(mut out, arena, h.expr)
+                out.push_str(",\"typeArguments\":")
+                j_opt_type_args(mut out, arena, h.type_args)
+                out.push_byte('}')
+                ei += 1
+            }
+            out.push_str("],\"body\":{\"type\":\"TSInterfaceBody\",\"body\":[")
+            let mi: u64 = 0
+            for mid in body {
+                if mi > 0 { out.push_byte(',') }
+                write_ts_member_json(mut out, arena, mid)
+                mi += 1
+            }
+            out.push_str("]}}")
+        },
+        .TsTypeAliasDecl { id, type_params, type_ann, declare } => {
+            j_open_node(mut out, "TSTypeAliasDeclaration", sp)
+            out.push_str(",\"id\":")
+            j_ident(mut out, id)
+            out.push_str(",\"declare\":")
+            j_bool(mut out, declare)
+            out.push_str(",\"typeParameters\":")
+            j_opt_type_params(mut out, arena, type_params)
+            out.push_str(",\"typeAnnotation\":")
+            write_type_json(mut out, arena, type_ann)
+            out.push_byte('}')
+        },
+        .TsEnumDecl { id, members, is_const, declare } => {
+            j_open_node(mut out, "TSEnumDeclaration", sp)
+            out.push_str(",\"id\":")
+            j_ident(mut out, id)
+            out.push_str(",\"const\":")
+            j_bool(mut out, is_const)
+            out.push_str(",\"declare\":")
+            j_bool(mut out, declare)
+            out.push_str(",\"members\":[")
+            let i: u64 = 0
+            for m in members {
+                if i > 0 { out.push_byte(',') }
+                j_open_node(mut out, "TSEnumMember", m.span)
+                out.push_str(",\"id\":")
+                j_str(mut out, m.name)
+                out.push_str(",\"initializer\":")
+                j_opt_expr(mut out, arena, m.init)
+                out.push_byte('}')
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .TsModuleDecl { id, body, kind, declare } => {
+            j_open_node(mut out, "TSModuleDeclaration", sp)
+            out.push_str(",\"kind\":")
+            let kstr = match kind { .Namespace => "namespace", .Module => "module", .Global => "global" }
+            j_str(mut out, kstr)
+            out.push_str(",\"declare\":")
+            j_bool(mut out, declare)
+            out.push_str(",\"id\":")
+            match id {
+                .Ident(ident) => j_ident(mut out, ident),
+                .Str { value, .. } => j_str(mut out, value),
+            }
+            out.push_str(",\"body\":")
+            match body {
+                .None => out.push_str("null"),
+                .Some(.Nested(ns)) => write_stmt_json(mut out, arena, ns),
+                .Some(.Block(stmts)) => {
+                    out.push_str("{\"type\":\"TSModuleBlock\",\"body\":[")
+                    let i: u64 = 0
+                    for s in stmts {
+                        if i > 0 { out.push_byte(',') }
+                        write_stmt_json(mut out, arena, s)
+                        i += 1
+                    }
+                    out.push_str("]}")
+                },
+            }
+            out.push_byte('}')
+        },
+        .TsImportEquals { id, module_ref, is_export, import_kind } => {
+            j_open_node(mut out, "TSImportEqualsDeclaration", sp)
+            out.push_str(",\"id\":")
+            j_ident(mut out, id)
+            out.push_str(",\"isExport\":")
+            j_bool(mut out, is_export)
+            out.push_str(",\"importKind\":")
+            j_str(mut out, if import_kind is .Type { "type" } else { "value" })
+            out.push_str(",\"moduleReference\":")
+            match module_ref {
+                .EntityName(en) => j_entity_name(mut out, en),
+                .ExternalRequire { source, span } => {
+                    j_open_node(mut out, "TSExternalModuleReference", span)
+                    out.push_str(",\"expression\":")
+                    j_str(mut out, source)
+                    out.push_byte('}')
+                },
+            }
+            out.push_byte('}')
+        },
+        .TsExportAssignment(eid) => {
+            j_open_node(mut out, "TSExportAssignment", sp)
+            out.push_str(",\"expression\":")
+            write_expr_json(mut out, arena, eid)
+            out.push_byte('}')
+        },
+        .TsNamespaceExport(id) => {
+            j_open_node(mut out, "TSNamespaceExportDeclaration", sp)
+            out.push_str(",\"id\":")
+            j_ident(mut out, id)
+            out.push_byte('}')
+        },
+        .Error => {
+            j_open_node(mut out, "ErrorStatement", sp)
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn write_func_json(mut out: std.bytes.Bytes, arena: AstArena, node_type: str, f: FuncData) {
+    j_open_node(mut out, node_type, f.span)
+    out.push_str(",\"id\":")
+    j_opt_ident(mut out, f.id)
+    out.push_str(",\"async\":")
+    j_bool(mut out, f.is_async)
+    out.push_str(",\"generator\":")
+    j_bool(mut out, f.is_generator)
+    out.push_str(",\"declare\":")
+    j_bool(mut out, f.declare)
+    out.push_str(",\"typeParameters\":")
+    j_opt_type_params(mut out, arena, f.type_params)
+    out.push_str(",\"params\":[")
+    let i: u64 = 0
+    for pid in f.params {
+        if i > 0 { out.push_byte(',') }
+        write_param_json(mut out, arena, pid)
+        i += 1
+    }
+    out.push_str("],\"returnType\":")
+    j_opt_type_ann(mut out, arena, f.return_type)
+    out.push_str(",\"body\":")
+    j_opt_stmt(mut out, arena, f.body)
+    out.push_byte('}')
+}
+
+priv fn write_class_json(mut out: std.bytes.Bytes, arena: AstArena, node_type: str, c: ClassData) {
+    j_open_node(mut out, node_type, c.span)
+    out.push_str(",\"id\":")
+    j_opt_ident(mut out, c.id)
+    out.push_str(",\"abstract\":")
+    j_bool(mut out, c.is_abstract)
+    out.push_str(",\"declare\":")
+    j_bool(mut out, c.declare)
+    out.push_str(",\"typeParameters\":")
+    j_opt_type_params(mut out, arena, c.type_params)
+    out.push_str(",\"superClass\":")
+    j_opt_expr(mut out, arena, c.super_class)
+    out.push_str(",\"superTypeArguments\":")
+    j_opt_type_args(mut out, arena, c.super_type_args)
+    out.push_str(",\"implements\":[")
+    let ii: u64 = 0
+    for h in c.implements_list {
+        if ii > 0 { out.push_byte(',') }
+        j_open_node(mut out, "TSClassImplements", h.span)
+        out.push_str(",\"expression\":")
+        write_expr_json(mut out, arena, h.expr)
+        out.push_str(",\"typeArguments\":")
+        j_opt_type_args(mut out, arena, h.type_args)
+        out.push_byte('}')
+        ii += 1
+    }
+    out.push_str("],\"decorators\":[")
+    let di: u64 = 0
+    for d in c.decorators {
+        if di > 0 { out.push_byte(',') }
+        write_expr_json(mut out, arena, d)
+        di += 1
+    }
+    out.push_str("],\"body\":{\"type\":\"ClassBody\",\"body\":[")
+    let bi: u64 = 0
+    for ceid in c.body {
+        if bi > 0 { out.push_byte(',') }
+        write_class_elem_json(mut out, arena, ceid)
+        bi += 1
+    }
+    out.push_str("]}}")
+}
+
+priv fn write_class_elem_json(mut out: std.bytes.Bytes, arena: AstArena, ceid: ClassElemId) {
+    let elem = arena.class_elems[ceid.id]
+    let sp = elem.span
+    match elem.kind {
+        .Method { key, method_kind, func, is_static, is_abstract, is_override, is_optional, accessibility, .. } => {
+            j_open_node(mut out, "MethodDefinition", sp)
+            out.push_str(",\"kind\":")
+            let mk = match method_kind {
+                .Constructor => "constructor",
+                .Get => "get",
+                .Set => "set",
+                .Method => "method",
+            }
+            j_str(mut out, mk)
+            out.push_str(",\"static\":")
+            j_bool(mut out, is_static)
+            out.push_str(",\"abstract\":")
+            j_bool(mut out, is_abstract)
+            out.push_str(",\"override\":")
+            j_bool(mut out, is_override)
+            out.push_str(",\"optional\":")
+            j_bool(mut out, is_optional)
+            if accessibility is .Some(acc) {
+                out.push_str(",\"accessibility\":")
+                j_str(mut out, acc.as_str())
+            }
+            out.push_str(",\"computed\":")
+            j_bool(mut out, j_prop_key_is_computed(key))
+            out.push_str(",\"key\":")
+            j_prop_key(mut out, arena, key)
+            out.push_str(",\"value\":")
+            write_func_json(mut out, arena, "FunctionExpression", func)
+            out.push_byte('}')
+        },
+        .Property { key, value, type_ann, is_static, is_readonly, is_abstract, is_override, is_declare, is_optional, is_definite, is_accessor, accessibility, .. } => {
+            let ntype = if is_accessor { "AccessorProperty" } else { "PropertyDefinition" }
+            j_open_node(mut out, ntype, sp)
+            out.push_str(",\"static\":")
+            j_bool(mut out, is_static)
+            out.push_str(",\"readonly\":")
+            j_bool(mut out, is_readonly)
+            out.push_str(",\"abstract\":")
+            j_bool(mut out, is_abstract)
+            out.push_str(",\"override\":")
+            j_bool(mut out, is_override)
+            out.push_str(",\"declare\":")
+            j_bool(mut out, is_declare)
+            out.push_str(",\"optional\":")
+            j_bool(mut out, is_optional)
+            out.push_str(",\"definite\":")
+            j_bool(mut out, is_definite)
+            if accessibility is .Some(acc) {
+                out.push_str(",\"accessibility\":")
+                j_str(mut out, acc.as_str())
+            }
+            out.push_str(",\"computed\":")
+            j_bool(mut out, j_prop_key_is_computed(key))
+            out.push_str(",\"key\":")
+            j_prop_key(mut out, arena, key)
+            out.push_str(",\"typeAnnotation\":")
+            j_opt_type_ann(mut out, arena, type_ann)
+            out.push_str(",\"value\":")
+            j_opt_expr(mut out, arena, value)
+            out.push_byte('}')
+        },
+        .StaticBlock(stmts) => {
+            j_open_node(mut out, "StaticBlock", sp)
+            out.push_str(",\"body\":[")
+            let i: u64 = 0
+            for s in stmts {
+                if i > 0 { out.push_byte(',') }
+                write_stmt_json(mut out, arena, s)
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .IndexSignature { param_name, param_type, value_type, is_readonly, is_static } => {
+            j_open_node(mut out, "TSIndexSignature", sp)
+            out.push_str(",\"readonly\":")
+            j_bool(mut out, is_readonly)
+            out.push_str(",\"static\":")
+            j_bool(mut out, is_static)
+            out.push_str(",\"parameter\":")
+            j_ident(mut out, param_name)
+            out.push_str(",\"parameterType\":")
+            write_type_json(mut out, arena, param_type)
+            out.push_str(",\"typeAnnotation\":")
+            write_type_json(mut out, arena, value_type)
+            out.push_byte('}')
+        },
+        .Empty => {
+            j_open_node(mut out, "EmptyClassElement", sp)
+            out.push_byte('}')
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+priv fn write_expr_json(mut out: std.bytes.Bytes, arena: AstArena, eid: ExprId) {
+    let expr = arena.exprs[eid.id]
+    let sp = expr.span
+    match expr.kind {
+        .Ident(name) => {
+            j_open_node(mut out, "Identifier", sp)
+            out.push_str(",\"name\":")
+            j_str(mut out, name)
+            out.push_byte('}')
+        },
+        .This => { j_open_node(mut out, "ThisExpression", sp); out.push_byte('}') },
+        .Super => { j_open_node(mut out, "Super", sp); out.push_byte('}') },
+        .NullLit => { j_open_node(mut out, "Literal", sp); out.push_str(",\"value\":null,\"raw\":\"null\"}") },
+        .BoolLit(b) => {
+            j_open_node(mut out, "Literal", sp)
+            out.push_str(",\"value\":")
+            j_bool(mut out, b)
+            out.push_byte('}')
+        },
+        .NumLit { raw, .. } => {
+            j_open_node(mut out, "Literal", sp)
+            out.push_str(",\"raw\":")
+            j_str(mut out, raw)
+            out.push_byte('}')
+        },
+        .BigIntLit(raw) => {
+            j_open_node(mut out, "Literal", sp)
+            out.push_str(",\"bigint\":")
+            j_str(mut out, raw)
+            out.push_byte('}')
+        },
+        .StrLit { value, raw } => {
+            j_open_node(mut out, "Literal", sp)
+            out.push_str(",\"value\":")
+            j_str(mut out, value)
+            out.push_str(",\"raw\":")
+            j_str(mut out, raw)
+            out.push_byte('}')
+        },
+        .RegExpLit { pattern, flags } => {
+            j_open_node(mut out, "Literal", sp)
+            out.push_str(",\"regex\":{\"pattern\":")
+            j_str(mut out, pattern)
+            out.push_str(",\"flags\":")
+            j_str(mut out, flags)
+            out.push_str("}}")
+        },
+        .TemplateLit { quasis, expressions } => {
+            j_open_node(mut out, "TemplateLiteral", sp)
+            out.push_str(",\"quasis\":[")
+            let qi: u64 = 0
+            for q in quasis {
+                if qi > 0 { out.push_byte(',') }
+                j_open_node(mut out, "TemplateElement", q.span)
+                out.push_str(",\"tail\":")
+                j_bool(mut out, q.tail)
+                out.push_str(",\"value\":{\"raw\":")
+                j_str(mut out, q.raw)
+                out.push_str(",\"cooked\":")
+                match q.cooked {
+                    .Some(c) => j_str(mut out, c),
+                    .None => out.push_str("null"),
+                }
+                out.push_str("}}")
+                qi += 1
+            }
+            out.push_str("],\"expressions\":[")
+            let ei: u64 = 0
+            for ex in expressions {
+                if ei > 0 { out.push_byte(',') }
+                write_expr_json(mut out, arena, ex)
+                ei += 1
+            }
+            out.push_str("]}")
+        },
+        .TaggedTemplate { tag, type_args, quasi } => {
+            j_open_node(mut out, "TaggedTemplateExpression", sp)
+            out.push_str(",\"tag\":")
+            write_expr_json(mut out, arena, tag)
+            out.push_str(",\"typeArguments\":")
+            j_opt_type_args(mut out, arena, type_args)
+            out.push_str(",\"quasi\":")
+            write_expr_json(mut out, arena, quasi)
+            out.push_byte('}')
+        },
+        .ArrayLit(elems) => {
+            j_open_node(mut out, "ArrayExpression", sp)
+            out.push_str(",\"elements\":[")
+            let i: u64 = 0
+            for el in elems {
+                if i > 0 { out.push_byte(',') }
+                match el {
+                    .None => out.push_str("null"),
+                    .Some(.Expr(ex)) => write_expr_json(mut out, arena, ex),
+                    .Some(.Spread(ex)) => {
+                        j_open_node(mut out, "SpreadElement", arena.exprs[ex.id].span)
+                        out.push_str(",\"argument\":")
+                        write_expr_json(mut out, arena, ex)
+                        out.push_byte('}')
+                    },
+                }
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .ObjectLit(props) => {
+            j_open_node(mut out, "ObjectExpression", sp)
+            out.push_str(",\"properties\":[")
+            let i: u64 = 0
+            for pid in props {
+                if i > 0 { out.push_byte(',') }
+                let prop = arena.obj_props[pid.id]
+                match prop.kind {
+                    .Spread(ex) => {
+                        j_open_node(mut out, "SpreadElement", prop.span)
+                        out.push_str(",\"argument\":")
+                        write_expr_json(mut out, arena, ex)
+                        out.push_byte('}')
+                    },
+                    .Property { key, value, shorthand, method, method_kind } => {
+                        j_open_node(mut out, "Property", prop.span)
+                        out.push_str(",\"kind\":")
+                        let kstr = match method_kind { .Get => "get", .Set => "set", _ => "init" }
+                        j_str(mut out, kstr)
+                        out.push_str(",\"shorthand\":")
+                        j_bool(mut out, shorthand)
+                        out.push_str(",\"method\":")
+                        j_bool(mut out, method)
+                        out.push_str(",\"computed\":")
+                        j_bool(mut out, j_prop_key_is_computed(key))
+                        out.push_str(",\"key\":")
+                        j_prop_key(mut out, arena, key)
+                        out.push_str(",\"value\":")
+                        write_expr_json(mut out, arena, value)
+                        out.push_byte('}')
+                    },
+                }
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .FuncExpr(f) => write_func_json(mut out, arena, "FunctionExpression", f),
+        .ArrowFunc { type_params, params, return_type, body, is_async } => {
+            j_open_node(mut out, "ArrowFunctionExpression", sp)
+            out.push_str(",\"async\":")
+            j_bool(mut out, is_async)
+            out.push_str(",\"expression\":")
+            j_bool(mut out, body is .Expr(_))
+            out.push_str(",\"typeParameters\":")
+            j_opt_type_params(mut out, arena, type_params)
+            out.push_str(",\"params\":[")
+            let i: u64 = 0
+            for pid in params {
+                if i > 0 { out.push_byte(',') }
+                write_param_json(mut out, arena, pid)
+                i += 1
+            }
+            out.push_str("],\"returnType\":")
+            j_opt_type_ann(mut out, arena, return_type)
+            out.push_str(",\"body\":")
+            match body {
+                .Expr(ex) => write_expr_json(mut out, arena, ex),
+                .Block(bs) => write_stmt_json(mut out, arena, bs),
+            }
+            out.push_byte('}')
+        },
+        .ClassExpr(c) => write_class_json(mut out, arena, "ClassExpression", c),
+        .Paren(inner) => {
+            j_open_node(mut out, "ParenthesizedExpression", sp)
+            out.push_str(",\"expression\":")
+            write_expr_json(mut out, arena, inner)
+            out.push_byte('}')
+        },
+        .Sequence(items) => {
+            j_open_node(mut out, "SequenceExpression", sp)
+            out.push_str(",\"expressions\":[")
+            let i: u64 = 0
+            for it in items {
+                if i > 0 { out.push_byte(',') }
+                write_expr_json(mut out, arena, it)
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .Unary { op, arg } => {
+            j_open_node(mut out, "UnaryExpression", sp)
+            out.push_str(",\"operator\":")
+            j_str(mut out, op.as_str())
+            out.push_str(",\"prefix\":true,\"argument\":")
+            write_expr_json(mut out, arena, arg)
+            out.push_byte('}')
+        },
+        .Update { op, arg, prefix } => {
+            j_open_node(mut out, "UpdateExpression", sp)
+            out.push_str(",\"operator\":")
+            j_str(mut out, op.as_str())
+            out.push_str(",\"prefix\":")
+            j_bool(mut out, prefix)
+            out.push_str(",\"argument\":")
+            write_expr_json(mut out, arena, arg)
+            out.push_byte('}')
+        },
+        .Binary { op, left, right } => {
+            j_open_node(mut out, "BinaryExpression", sp)
+            out.push_str(",\"operator\":")
+            j_str(mut out, op.as_str())
+            out.push_str(",\"left\":")
+            write_expr_json(mut out, arena, left)
+            out.push_str(",\"right\":")
+            write_expr_json(mut out, arena, right)
+            out.push_byte('}')
+        },
+        .Logical { op, left, right } => {
+            j_open_node(mut out, "LogicalExpression", sp)
+            out.push_str(",\"operator\":")
+            j_str(mut out, op.as_str())
+            out.push_str(",\"left\":")
+            write_expr_json(mut out, arena, left)
+            out.push_str(",\"right\":")
+            write_expr_json(mut out, arena, right)
+            out.push_byte('}')
+        },
+        .Assign { op, left, right } => {
+            j_open_node(mut out, "AssignmentExpression", sp)
+            out.push_str(",\"operator\":")
+            j_str(mut out, op.as_str())
+            out.push_str(",\"left\":")
+            write_pat_json(mut out, arena, left)
+            out.push_str(",\"right\":")
+            write_expr_json(mut out, arena, right)
+            out.push_byte('}')
+        },
+        .Conditional { cond, consequent, alternate } => {
+            j_open_node(mut out, "ConditionalExpression", sp)
+            out.push_str(",\"test\":")
+            write_expr_json(mut out, arena, cond)
+            out.push_str(",\"consequent\":")
+            write_expr_json(mut out, arena, consequent)
+            out.push_str(",\"alternate\":")
+            write_expr_json(mut out, arena, alternate)
+            out.push_byte('}')
+        },
+        .Member { object, property, optional } => {
+            j_open_node(mut out, "MemberExpression", sp)
+            out.push_str(",\"object\":")
+            write_expr_json(mut out, arena, object)
+            out.push_str(",\"computed\":")
+            j_bool(mut out, property is .Computed(_))
+            out.push_str(",\"optional\":")
+            j_bool(mut out, optional)
+            out.push_str(",\"property\":")
+            match property {
+                .Ident(id) => j_ident(mut out, id),
+                .Private(id) => {
+                    j_open_node(mut out, "PrivateIdentifier", id.span)
+                    out.push_str(",\"name\":")
+                    j_str(mut out, id.name)
+                    out.push_byte('}')
+                },
+                .Computed(ex) => write_expr_json(mut out, arena, ex),
+            }
+            out.push_byte('}')
+        },
+        .Call { callee, type_args, args, optional } => {
+            j_open_node(mut out, "CallExpression", sp)
+            out.push_str(",\"callee\":")
+            write_expr_json(mut out, arena, callee)
+            out.push_str(",\"optional\":")
+            j_bool(mut out, optional)
+            out.push_str(",\"typeArguments\":")
+            j_opt_type_args(mut out, arena, type_args)
+            out.push_str(",\"arguments\":[")
+            write_call_args_json(mut out, arena, args)
+            out.push_str("]}")
+        },
+        .New { callee, type_args, args } => {
+            j_open_node(mut out, "NewExpression", sp)
+            out.push_str(",\"callee\":")
+            write_expr_json(mut out, arena, callee)
+            out.push_str(",\"typeArguments\":")
+            j_opt_type_args(mut out, arena, type_args)
+            out.push_str(",\"arguments\":[")
+            write_call_args_json(mut out, arena, args)
+            out.push_str("]}")
+        },
+        .Chain(inner) => {
+            j_open_node(mut out, "ChainExpression", sp)
+            out.push_str(",\"expression\":")
+            write_expr_json(mut out, arena, inner)
+            out.push_byte('}')
+        },
+        .Await(arg) => {
+            j_open_node(mut out, "AwaitExpression", sp)
+            out.push_str(",\"argument\":")
+            write_expr_json(mut out, arena, arg)
+            out.push_byte('}')
+        },
+        .Yield { arg, delegate } => {
+            j_open_node(mut out, "YieldExpression", sp)
+            out.push_str(",\"delegate\":")
+            j_bool(mut out, delegate)
+            out.push_str(",\"argument\":")
+            j_opt_expr(mut out, arena, arg)
+            out.push_byte('}')
+        },
+        .MetaProp { meta, property } => {
+            j_open_node(mut out, "MetaProperty", sp)
+            out.push_str(",\"meta\":")
+            j_str(mut out, meta)
+            out.push_str(",\"property\":")
+            j_str(mut out, property)
+            out.push_byte('}')
+        },
+        .ImportExpr { source, options } => {
+            j_open_node(mut out, "ImportExpression", sp)
+            out.push_str(",\"source\":")
+            write_expr_json(mut out, arena, source)
+            out.push_str(",\"options\":")
+            j_opt_expr(mut out, arena, options)
+            out.push_byte('}')
+        },
+        .TsAs { expr, type_ann } => {
+            j_open_node(mut out, "TSAsExpression", sp)
+            out.push_str(",\"expression\":")
+            write_expr_json(mut out, arena, expr)
+            out.push_str(",\"typeAnnotation\":")
+            write_type_json(mut out, arena, type_ann)
+            out.push_byte('}')
+        },
+        .TsSatisfies { expr, type_ann } => {
+            j_open_node(mut out, "TSSatisfiesExpression", sp)
+            out.push_str(",\"expression\":")
+            write_expr_json(mut out, arena, expr)
+            out.push_str(",\"typeAnnotation\":")
+            write_type_json(mut out, arena, type_ann)
+            out.push_byte('}')
+        },
+        .TsNonNull(inner) => {
+            j_open_node(mut out, "TSNonNullExpression", sp)
+            out.push_str(",\"expression\":")
+            write_expr_json(mut out, arena, inner)
+            out.push_byte('}')
+        },
+        .TsTypeAssertion { type_ann, expr } => {
+            j_open_node(mut out, "TSTypeAssertion", sp)
+            out.push_str(",\"typeAnnotation\":")
+            write_type_json(mut out, arena, type_ann)
+            out.push_str(",\"expression\":")
+            write_expr_json(mut out, arena, expr)
+            out.push_byte('}')
+        },
+        .TsInstantiation { expr, type_args } => {
+            j_open_node(mut out, "TSInstantiationExpression", sp)
+            out.push_str(",\"expression\":")
+            write_expr_json(mut out, arena, expr)
+            out.push_str(",\"typeArguments\":")
+            j_opt_type_args(mut out, arena, .Some(type_args.clone()))
+            out.push_byte('}')
+        },
+        .JsxElement { opening, children, closing } => {
+            j_open_node(mut out, "JSXElement", sp)
+            out.push_str(",\"openingElement\":")
+            j_open_node(mut out, "JSXOpeningElement", opening.span)
+            out.push_str(",\"name\":")
+            write_jsx_name_json(mut out, opening.name)
+            out.push_str(",\"typeArguments\":")
+            j_opt_type_args(mut out, arena, opening.type_args)
+            out.push_str(",\"selfClosing\":")
+            j_bool(mut out, opening.self_closing)
+            out.push_str(",\"attributes\":[")
+            let ai: u64 = 0
+            for aid in opening.attrs {
+                if ai > 0 { out.push_byte(',') }
+                write_jsx_attr_json(mut out, arena, aid)
+                ai += 1
+            }
+            out.push_str("]},\"children\":[")
+            let ci: u64 = 0
+            for cid in children {
+                if ci > 0 { out.push_byte(',') }
+                write_jsx_child_json(mut out, arena, cid)
+                ci += 1
+            }
+            out.push_str("],\"closingElement\":")
+            match closing {
+                .None => out.push_str("null"),
+                .Some(cn) => {
+                    j_open_node(mut out, "JSXClosingElement", cn.span)
+                    out.push_str(",\"name\":")
+                    write_jsx_name_json(mut out, cn)
+                    out.push_byte('}')
+                },
+            }
+            out.push_byte('}')
+        },
+        .JsxFragment { children } => {
+            j_open_node(mut out, "JSXFragment", sp)
+            out.push_str(",\"children\":[")
+            let ci: u64 = 0
+            for cid in children {
+                if ci > 0 { out.push_byte(',') }
+                write_jsx_child_json(mut out, arena, cid)
+                ci += 1
+            }
+            out.push_str("]}")
+        },
+        .Error => {
+            j_open_node(mut out, "ErrorExpression", sp)
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn write_call_args_json(mut out: std.bytes.Bytes, arena: AstArena, args: Vec<CallArg>) {
+    let i: u64 = 0
+    for a in args {
+        if i > 0 { out.push_byte(',') }
+        match a {
+            .Expr(ex) => write_expr_json(mut out, arena, ex),
+            .Spread(ex) => {
+                j_open_node(mut out, "SpreadElement", arena.exprs[ex.id].span)
+                out.push_str(",\"argument\":")
+                write_expr_json(mut out, arena, ex)
+                out.push_byte('}')
+            },
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patterns, Parameters, TypeScript Types & JSX Helpers
+// ---------------------------------------------------------------------------
+
+priv fn write_param_json(mut out: std.bytes.Bytes, arena: AstArena, pid: ParamId) {
+    let param = arena.params[pid.id]
+    if param.accessibility is .Some(_) || param.is_readonly || param.is_override {
+        j_open_node(mut out, "TSParameterProperty", param.span)
+        if param.accessibility is .Some(a) {
+            out.push_str(",\"accessibility\":")
+            j_str(mut out, a.as_str())
+        }
+        out.push_str(",\"readonly\":")
+        j_bool(mut out, param.is_readonly)
+        out.push_str(",\"override\":")
+        j_bool(mut out, param.is_override)
+        out.push_str(",\"parameter\":")
+        write_pat_json(mut out, arena, param.pat)
+        out.push_byte('}')
+        return
+    }
+    write_pat_json(mut out, arena, param.pat)
+}
+
+priv fn write_pat_json(mut out: std.bytes.Bytes, arena: AstArena, pid: PatId) {
+    let pat = arena.pats[pid.id]
+    let sp = pat.span
+    match pat.kind {
+        .Ident { name, type_ann, optional } => {
+            j_open_node(mut out, "Identifier", sp)
+            out.push_str(",\"name\":")
+            j_str(mut out, name)
+            if optional {
+                out.push_str(",\"optional\":true")
+            }
+            if type_ann is .Some(_) {
+                out.push_str(",\"typeAnnotation\":")
+                j_opt_type_ann(mut out, arena, type_ann)
+            }
+            out.push_byte('}')
+        },
+        .Array { elements, type_ann, optional } => {
+            j_open_node(mut out, "ArrayPattern", sp)
+            if optional { out.push_str(",\"optional\":true") }
+            if type_ann is .Some(_) {
+                out.push_str(",\"typeAnnotation\":")
+                j_opt_type_ann(mut out, arena, type_ann)
+            }
+            out.push_str(",\"elements\":[")
+            let i: u64 = 0
+            for el in elements {
+                if i > 0 { out.push_byte(',') }
+                match el {
+                    .Some(ep) => write_pat_json(mut out, arena, ep),
+                    .None => out.push_str("null"),
+                }
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .Object { props, type_ann, optional } => {
+            j_open_node(mut out, "ObjectPattern", sp)
+            if optional { out.push_str(",\"optional\":true") }
+            if type_ann is .Some(_) {
+                out.push_str(",\"typeAnnotation\":")
+                j_opt_type_ann(mut out, arena, type_ann)
+            }
+            out.push_str(",\"properties\":[")
+            let i: u64 = 0
+            for pr in props {
+                if i > 0 { out.push_byte(',') }
+                match pr {
+                    .KeyValue { key, value, shorthand, span } => {
+                        j_open_node(mut out, "Property", span)
+                        out.push_str(",\"shorthand\":")
+                        j_bool(mut out, shorthand)
+                        out.push_str(",\"computed\":")
+                        j_bool(mut out, j_prop_key_is_computed(key))
+                        out.push_str(",\"key\":")
+                        j_prop_key(mut out, arena, key)
+                        out.push_str(",\"value\":")
+                        write_pat_json(mut out, arena, value)
+                        out.push_byte('}')
+                    },
+                    .Rest { arg, span } => {
+                        j_open_node(mut out, "RestElement", span)
+                        out.push_str(",\"argument\":")
+                        write_pat_json(mut out, arena, arg)
+                        out.push_byte('}')
+                    },
+                }
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .Rest { arg, type_ann } => {
+            j_open_node(mut out, "RestElement", sp)
+            out.push_str(",\"argument\":")
+            write_pat_json(mut out, arena, arg)
+            if type_ann is .Some(_) {
+                out.push_str(",\"typeAnnotation\":")
+                j_opt_type_ann(mut out, arena, type_ann)
+            }
+            out.push_byte('}')
+        },
+        .Assign { left, right } => {
+            j_open_node(mut out, "AssignmentPattern", sp)
+            out.push_str(",\"left\":")
+            write_pat_json(mut out, arena, left)
+            out.push_str(",\"right\":")
+            write_expr_json(mut out, arena, right)
+            out.push_byte('}')
+        },
+        .Expr(eid) => write_expr_json(mut out, arena, eid),
+        .Error => {
+            j_open_node(mut out, "ErrorPattern", sp)
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn write_type_param_json(mut out: std.bytes.Bytes, arena: AstArena, tpid: TypeParamId) {
+    let tp = arena.type_params[tpid.id]
+    j_open_node(mut out, "TSTypeParameter", tp.span)
+    out.push_str(",\"name\":")
+    j_ident(mut out, tp.name)
+    out.push_str(",\"const\":")
+    j_bool(mut out, tp.is_const)
+    out.push_str(",\"in\":")
+    j_bool(mut out, tp.is_in)
+    out.push_str(",\"out\":")
+    j_bool(mut out, tp.is_out)
+    out.push_str(",\"constraint\":")
+    match tp.constraint {
+        .Some(c) => write_type_json(mut out, arena, c),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"default\":")
+    match tp.default_type {
+        .Some(d) => write_type_json(mut out, arena, d),
+        .None => out.push_str("null"),
+    }
+    out.push_byte('}')
+}
+
+priv fn write_ts_member_json(mut out: std.bytes.Bytes, arena: AstArena, mid: TsMemberId) {
+    let mem = arena.ts_members[mid.id]
+    let sp = mem.span
+    match mem.kind {
+        .Property { key, type_ann, is_readonly, is_optional } => {
+            j_open_node(mut out, "TSPropertySignature", sp)
+            out.push_str(",\"readonly\":")
+            j_bool(mut out, is_readonly)
+            out.push_str(",\"optional\":")
+            j_bool(mut out, is_optional)
+            out.push_str(",\"computed\":")
+            j_bool(mut out, j_prop_key_is_computed(key))
+            out.push_str(",\"key\":")
+            j_prop_key(mut out, arena, key)
+            out.push_str(",\"typeAnnotation\":")
+            j_opt_type_ann(mut out, arena, type_ann)
+            out.push_byte('}')
+        },
+        .Method { key, type_params, params, return_type, is_optional, .. } => {
+            j_open_node(mut out, "TSMethodSignature", sp)
+            out.push_str(",\"optional\":")
+            j_bool(mut out, is_optional)
+            out.push_str(",\"computed\":")
+            j_bool(mut out, j_prop_key_is_computed(key))
+            out.push_str(",\"key\":")
+            j_prop_key(mut out, arena, key)
+            out.push_str(",\"typeParameters\":")
+            j_opt_type_params(mut out, arena, type_params)
+            out.push_str(",\"params\":[")
+            let i: u64 = 0
+            for p in params {
+                if i > 0 { out.push_byte(',') }
+                write_param_json(mut out, arena, p)
+                i += 1
+            }
+            out.push_str("],\"returnType\":")
+            j_opt_type_ann(mut out, arena, return_type)
+            out.push_byte('}')
+        },
+        .CallSignature { type_params, params, return_type } => {
+            j_open_node(mut out, "TSCallSignatureDeclaration", sp)
+            out.push_str(",\"typeParameters\":")
+            j_opt_type_params(mut out, arena, type_params)
+            out.push_str(",\"params\":[")
+            let i: u64 = 0
+            for p in params {
+                if i > 0 { out.push_byte(',') }
+                write_param_json(mut out, arena, p)
+                i += 1
+            }
+            out.push_str("],\"returnType\":")
+            j_opt_type_ann(mut out, arena, return_type)
+            out.push_byte('}')
+        },
+        .ConstructSignature { type_params, params, return_type } => {
+            j_open_node(mut out, "TSConstructSignatureDeclaration", sp)
+            out.push_str(",\"typeParameters\":")
+            j_opt_type_params(mut out, arena, type_params)
+            out.push_str(",\"params\":[")
+            let i: u64 = 0
+            for p in params {
+                if i > 0 { out.push_byte(',') }
+                write_param_json(mut out, arena, p)
+                i += 1
+            }
+            out.push_str("],\"returnType\":")
+            j_opt_type_ann(mut out, arena, return_type)
+            out.push_byte('}')
+        },
+        .IndexSignature { param_name, param_type, value_type, is_readonly } => {
+            j_open_node(mut out, "TSIndexSignature", sp)
+            out.push_str(",\"readonly\":")
+            j_bool(mut out, is_readonly)
+            out.push_str(",\"parameter\":")
+            j_ident(mut out, param_name)
+            out.push_str(",\"parameterType\":")
+            write_type_json(mut out, arena, param_type)
+            out.push_str(",\"typeAnnotation\":")
+            write_type_json(mut out, arena, value_type)
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn write_type_json(mut out: std.bytes.Bytes, arena: AstArena, tid: TypeId) {
+    let tt = arena.types[tid.id]
+    let sp = tt.span
+    match tt.kind {
+        .Any => { j_open_node(mut out, "TSAnyKeyword", sp); out.push_byte('}') },
+        .Unknown => { j_open_node(mut out, "TSUnknownKeyword", sp); out.push_byte('}') },
+        .Never => { j_open_node(mut out, "TSNeverKeyword", sp); out.push_byte('}') },
+        .Void => { j_open_node(mut out, "TSVoidKeyword", sp); out.push_byte('}') },
+        .Undefined => { j_open_node(mut out, "TSUndefinedKeyword", sp); out.push_byte('}') },
+        .Null => { j_open_node(mut out, "TSNullKeyword", sp); out.push_byte('}') },
+        .Boolean => { j_open_node(mut out, "TSBooleanKeyword", sp); out.push_byte('}') },
+        .Number => { j_open_node(mut out, "TSNumberKeyword", sp); out.push_byte('}') },
+        .String => { j_open_node(mut out, "TSStringKeyword", sp); out.push_byte('}') },
+        .BigInt => { j_open_node(mut out, "TSBigIntKeyword", sp); out.push_byte('}') },
+        .Symbol => { j_open_node(mut out, "TSSymbolKeyword", sp); out.push_byte('}') },
+        .Object => { j_open_node(mut out, "TSObjectKeyword", sp); out.push_byte('}') },
+        .Intrinsic => { j_open_node(mut out, "TSIntrinsicKeyword", sp); out.push_byte('}') },
+        .This => { j_open_node(mut out, "TSThisType", sp); out.push_byte('}') },
+        .LitStr { value, .. } => {
+            j_open_node(mut out, "TSLiteralType", sp)
+            out.push_str(",\"literal\":")
+            j_str(mut out, value)
+            out.push_byte('}')
+        },
+        .LitNum(raw) => {
+            j_open_node(mut out, "TSLiteralType", sp)
+            out.push_str(",\"literal\":")
+            j_str(mut out, raw)
+            out.push_byte('}')
+        },
+        .LitBigInt(raw) => {
+            j_open_node(mut out, "TSLiteralType", sp)
+            out.push_str(",\"bigint\":")
+            j_str(mut out, raw)
+            out.push_byte('}')
+        },
+        .LitBool(b) => {
+            j_open_node(mut out, "TSLiteralType", sp)
+            out.push_str(",\"literal\":")
+            j_bool(mut out, b)
+            out.push_byte('}')
+        },
+        .TypeRef { name, type_args } => {
+            j_open_node(mut out, "TSTypeReference", sp)
+            out.push_str(",\"typeName\":")
+            j_entity_name(mut out, name)
+            out.push_str(",\"typeArguments\":")
+            j_opt_type_args(mut out, arena, type_args)
+            out.push_byte('}')
+        },
+        .Array(elem) => {
+            j_open_node(mut out, "TSArrayType", sp)
+            out.push_str(",\"elementType\":")
+            write_type_json(mut out, arena, elem)
+            out.push_byte('}')
+        },
+        .Tuple(elems) => {
+            j_open_node(mut out, "TSTupleType", sp)
+            out.push_str(",\"elementTypes\":[")
+            let i: u64 = 0
+            for el in elems {
+                if i > 0 { out.push_byte(',') }
+                if el.label is .Some(lbl) {
+                    j_open_node(mut out, "TSNamedTupleMember", el.span)
+                    out.push_str(",\"label\":")
+                    j_ident(mut out, lbl)
+                    out.push_str(",\"optional\":")
+                    j_bool(mut out, el.optional)
+                    out.push_str(",\"rest\":")
+                    j_bool(mut out, el.is_rest)
+                    out.push_str(",\"elementType\":")
+                    write_type_json(mut out, arena, el.elem_type)
+                    out.push_byte('}')
+                } else if el.is_rest {
+                    j_open_node(mut out, "TSRestType", el.span)
+                    out.push_str(",\"typeAnnotation\":")
+                    write_type_json(mut out, arena, el.elem_type)
+                    out.push_byte('}')
+                } else if el.optional {
+                    j_open_node(mut out, "TSOptionalType", el.span)
+                    out.push_str(",\"typeAnnotation\":")
+                    write_type_json(mut out, arena, el.elem_type)
+                    out.push_byte('}')
+                } else {
+                    write_type_json(mut out, arena, el.elem_type)
+                }
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .Union(types) => {
+            j_open_node(mut out, "TSUnionType", sp)
+            out.push_str(",\"types\":[")
+            let i: u64 = 0
+            for t in types {
+                if i > 0 { out.push_byte(',') }
+                write_type_json(mut out, arena, t)
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .Intersection(types) => {
+            j_open_node(mut out, "TSIntersectionType", sp)
+            out.push_str(",\"types\":[")
+            let i: u64 = 0
+            for t in types {
+                if i > 0 { out.push_byte(',') }
+                write_type_json(mut out, arena, t)
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .Paren(inner) => {
+            j_open_node(mut out, "TSParenthesizedType", sp)
+            out.push_str(",\"typeAnnotation\":")
+            write_type_json(mut out, arena, inner)
+            out.push_byte('}')
+        },
+        .Func { type_params, params, return_type, is_constructor, is_abstract } => {
+            let ntype = if is_constructor { "TSConstructorType" } else { "TSFunctionType" }
+            j_open_node(mut out, ntype, sp)
+            if is_constructor {
+                out.push_str(",\"abstract\":")
+                j_bool(mut out, is_abstract)
+            }
+            out.push_str(",\"typeParameters\":")
+            j_opt_type_params(mut out, arena, type_params)
+            out.push_str(",\"params\":[")
+            let i: u64 = 0
+            for p in params {
+                if i > 0 { out.push_byte(',') }
+                write_param_json(mut out, arena, p)
+                i += 1
+            }
+            out.push_str("],\"returnType\":")
+            write_type_json(mut out, arena, return_type)
+            out.push_byte('}')
+        },
+        .TypeLit(members) => {
+            j_open_node(mut out, "TSTypeLiteral", sp)
+            out.push_str(",\"members\":[")
+            let i: u64 = 0
+            for m in members {
+                if i > 0 { out.push_byte(',') }
+                write_ts_member_json(mut out, arena, m)
+                i += 1
+            }
+            out.push_str("]}")
+        },
+        .Conditional { check_type, extends_type, true_type, false_type } => {
+            j_open_node(mut out, "TSConditionalType", sp)
+            out.push_str(",\"checkType\":")
+            write_type_json(mut out, arena, check_type)
+            out.push_str(",\"extendsType\":")
+            write_type_json(mut out, arena, extends_type)
+            out.push_str(",\"trueType\":")
+            write_type_json(mut out, arena, true_type)
+            out.push_str(",\"falseType\":")
+            write_type_json(mut out, arena, false_type)
+            out.push_byte('}')
+        },
+        .Mapped { key_name, constraint, name_type, value_type, readonly_mod, optional_mod } => {
+            j_open_node(mut out, "TSMappedType", sp)
+            out.push_str(",\"key\":")
+            j_ident(mut out, key_name)
+            out.push_str(",\"constraint\":")
+            write_type_json(mut out, arena, constraint)
+            out.push_str(",\"nameType\":")
+            match name_type {
+                .Some(nt) => write_type_json(mut out, arena, nt),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"readonly\":")
+            j_mapped_mod(mut out, readonly_mod)
+            out.push_str(",\"optional\":")
+            j_mapped_mod(mut out, optional_mod)
+            out.push_str(",\"typeAnnotation\":")
+            match value_type {
+                .Some(vt) => write_type_json(mut out, arena, vt),
+                .None => out.push_str("null"),
+            }
+            out.push_byte('}')
+        },
+        .IndexedAccess { object_type, index_type } => {
+            j_open_node(mut out, "TSIndexedAccessType", sp)
+            out.push_str(",\"objectType\":")
+            write_type_json(mut out, arena, object_type)
+            out.push_str(",\"indexType\":")
+            write_type_json(mut out, arena, index_type)
+            out.push_byte('}')
+        },
+        .TypeOp { op, target } => {
+            j_open_node(mut out, "TSTypeOperator", sp)
+            out.push_str(",\"operator\":")
+            let op_s = match op { .Keyof => "keyof", .Unique => "unique", .Readonly => "readonly" }
+            j_str(mut out, op_s)
+            out.push_str(",\"typeAnnotation\":")
+            write_type_json(mut out, arena, target)
+            out.push_byte('}')
+        },
+        .TypeQuery { expr_name, type_args } => {
+            j_open_node(mut out, "TSTypeQuery", sp)
+            out.push_str(",\"exprName\":")
+            j_entity_name(mut out, expr_name)
+            out.push_str(",\"typeArguments\":")
+            j_opt_type_args(mut out, arena, type_args)
+            out.push_byte('}')
+        },
+        .Infer { type_param } => {
+            j_open_node(mut out, "TSInferType", sp)
+            out.push_str(",\"typeParameter\":")
+            write_type_param_json(mut out, arena, type_param)
+            out.push_byte('}')
+        },
+        .Predicate { param_name, asserts, type_ann } => {
+            j_open_node(mut out, "TSTypePredicate", sp)
+            out.push_str(",\"parameterName\":")
+            j_str(mut out, param_name)
+            out.push_str(",\"asserts\":")
+            j_bool(mut out, asserts)
+            out.push_str(",\"typeAnnotation\":")
+            j_opt_type_ann(mut out, arena, type_ann)
+            out.push_byte('}')
+        },
+        .TemplateLit { quasis, types } => {
+            j_open_node(mut out, "TSTemplateLiteralType", sp)
+            out.push_str(",\"quasis\":[")
+            let qi: u64 = 0
+            for q in quasis {
+                if qi > 0 { out.push_byte(',') }
+                j_str(mut out, q.raw)
+                qi += 1
+            }
+            out.push_str("],\"types\":[")
+            let ti: u64 = 0
+            for t in types {
+                if ti > 0 { out.push_byte(',') }
+                write_type_json(mut out, arena, t)
+                ti += 1
+            }
+            out.push_str("]}")
+        },
+        .ImportType { arg, qualifier, type_args } => {
+            j_open_node(mut out, "TSImportType", sp)
+            out.push_str(",\"argument\":")
+            j_str(mut out, arg)
+            out.push_str(",\"qualifier\":")
+            match qualifier {
+                .Some(q) => j_entity_name(mut out, q),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"typeArguments\":")
+            j_opt_type_args(mut out, arena, type_args)
+            out.push_byte('}')
+        },
+        .Error => {
+            j_open_node(mut out, "TSErrorType", sp)
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn j_mapped_mod(mut out: std.bytes.Bytes, m: TsMappedMod) {
+    match m {
+        .Absent => out.push_str("null"),
+        .Present => out.push_str("true"),
+        .Plus => out.push_str("\"+\""),
+        .Minus => out.push_str("\"-\""),
+    }
+}
+
+priv fn write_jsx_name_json(mut out: std.bytes.Bytes, name: JsxName) {
+    match name.kind {
+        .Ident(s) => {
+            j_open_node(mut out, "JSXIdentifier", name.span)
+            out.push_str(",\"name\":")
+            j_str(mut out, s)
+            out.push_byte('}')
+        },
+        .Namespaced { ns, name: n } => {
+            j_open_node(mut out, "JSXNamespacedName", name.span)
+            out.push_str(",\"namespace\":")
+            j_str(mut out, ns)
+            out.push_str(",\"name\":")
+            j_str(mut out, n)
+            out.push_byte('}')
+        },
+        .Member(parts) => {
+            j_open_node(mut out, "JSXMemberExpression", name.span)
+            out.push_str(",\"parts\":[")
+            let i: u64 = 0
+            for part in parts {
+                if i > 0 { out.push_byte(',') }
+                j_str(mut out, part)
+                i += 1
+            }
+            out.push_str("]}")
+        },
+    }
+}
+
+priv fn write_jsx_attr_json(mut out: std.bytes.Bytes, arena: AstArena, aid: JsxAttrId) {
+    let attr = arena.jsx_attrs[aid.id]
+    match attr.kind {
+        .Spread(ex) => {
+            j_open_node(mut out, "JSXSpreadAttribute", attr.span)
+            out.push_str(",\"argument\":")
+            write_expr_json(mut out, arena, ex)
+            out.push_byte('}')
+        },
+        .Attr { name, value } => {
+            j_open_node(mut out, "JSXAttribute", attr.span)
+            out.push_str(",\"name\":")
+            write_jsx_name_json(mut out, name)
+            out.push_str(",\"value\":")
+            match value {
+                .None => out.push_str("null"),
+                .Some(.Str { value: v, raw, span }) => {
+                    j_open_node(mut out, "Literal", span)
+                    out.push_str(",\"value\":")
+                    j_str(mut out, v)
+                    out.push_str(",\"raw\":")
+                    j_str(mut out, raw)
+                    out.push_byte('}')
+                },
+                .Some(.Expr { expression, span }) => {
+                    j_open_node(mut out, "JSXExpressionContainer", span)
+                    out.push_str(",\"expression\":")
+                    write_expr_json(mut out, arena, expression)
+                    out.push_byte('}')
+                },
+                .Some(.Element(el)) => write_expr_json(mut out, arena, el),
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn write_jsx_child_json(mut out: std.bytes.Bytes, arena: AstArena, cid: JsxChildId) {
+    let ch = arena.jsx_children[cid.id]
+    match ch.kind {
+        .Text { value, raw } => {
+            j_open_node(mut out, "JSXText", ch.span)
+            out.push_str(",\"value\":")
+            j_str(mut out, value)
+            out.push_str(",\"raw\":")
+            j_str(mut out, raw)
+            out.push_byte('}')
+        },
+        .Expr(opt) => {
+            j_open_node(mut out, "JSXExpressionContainer", ch.span)
+            out.push_str(",\"expression\":")
+            match opt {
+                .Some(ex) => write_expr_json(mut out, arena, ex),
+                .None => out.push_str("{\"type\":\"JSXEmptyExpression\"}"),
+            }
+            out.push_byte('}')
+        },
+        .Spread(ex) => {
+            j_open_node(mut out, "JSXSpreadChild", ch.span)
+            out.push_str(",\"expression\":")
+            write_expr_json(mut out, arena, ex)
+            out.push_byte('}')
+        },
+        .Element(ex) => write_expr_json(mut out, arena, ex),
+    }
+}

@@ -1,0 +1,270 @@
+/// Comprehensive ECMAScript 2024 parser tests: ASI, regex vs division, arrow functions,
+/// destructuring, classes, async/generators, control flow, modules, and precedence.
+namespace oxc_parser
+
+test "js_var_let_const_using_and_destructuring" {
+    let src = """
+        var a = 1, b = 2
+        let [x, , y = 10, ...rest] = arr
+        const { foo, bar: baz = 20, [computed]: val, ...others } = obj
+        using handle = acquire()
+        async function f() {
+            await using stream = openStream()
+        }
+    """
+    let r = parse(src, .Mjs)
+    assert r.is_ok()
+    assert r.program.body.len() == 5
+}
+
+test "js_let_contextual_in_script_mode" {
+    let src = "let = 1;\nlet\nx = 2;"
+    let r = parse(src, .Js)
+    assert r.is_ok()
+    assert r.program.body.len() == 3
+}
+
+test "js_precedence_and_associativity" {
+    // `**` is right-associative: `2 ** 3 ** 4` == `2 ** (3 ** 4)`
+    let r = parse("const v = 2 ** 3 ** 4;", .Js)
+    assert r.is_ok()
+    let s = r.arena.stmts[r.program.body[0].id]
+    if s.kind is .VarDecl { decls, .. } {
+        if decls[0].init is .Some(eid) {
+            if r.arena.exprs[eid.id].kind is .Binary { op: .Exp, left, right } {
+                assert r.arena.exprs[left.id].kind is .NumLit { .. }
+                assert r.arena.exprs[right.id].kind is .Binary { op: .Exp, .. }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Forbidden mixing of `??` with `&&`/`||` without parens
+    let bad_mix = parse("const a = x ?? y || z;", .Js)
+    assert bad_mix.errors.len() >= 1
+    let ok_mix = parse("const a = (x ?? y) || z;", .Js)
+    assert ok_mix.is_ok()
+
+    // Forbidden unary directly before `**` without parens
+    let bad_exp = parse("const a = -2 ** 3;", .Js)
+    assert bad_exp.errors.len() >= 1
+    let ok_exp = parse("const a = (-2) ** 3;", .Js)
+    assert ok_exp.is_ok()
+}
+
+test "js_regex_vs_division_disambiguation" {
+    let src = r#"
+        const d1 = a / b / c
+        const r1 = /hello\/world/gi
+        let x = 10
+        x /= 2
+        const r2 = /=foo/g
+        function f() { return /[a/b]+/u }
+        if (cond) /pat/.test(str)
+        const d2 = (a + b) / 2
+    "#
+    let r = parse(src, .Js)
+    assert r.is_ok()
+    assert r.program.body.len() == 8
+    // Verify `r1` is RegExpLit and `d1` is Binary(Div)
+    let st0 = r.arena.stmts[r.program.body[0].id]
+    if st0.kind is .VarDecl { decls, .. } {
+        if decls[0].init is .Some(eid) {
+            assert r.arena.exprs[eid.id].kind is .Binary { op: .Div, .. }
+        } else {
+            assert false
+        }
+    }
+    let st1 = r.arena.stmts[r.program.body[1].id]
+    if st1.kind is .VarDecl { decls, .. } {
+        if decls[0].init is .Some(eid) {
+            if r.arena.exprs[eid.id].kind is .RegExpLit { pattern, flags } {
+                assert pattern == "hello\\/world"
+                assert flags == "gi"
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "js_asi_tricky_spec_cases" {
+    // 1. Restricted production: `return\n42` splits into `return;` + `42;`
+    let r1 = parse("function f() {\n  return\n  42\n}", .Js)
+    assert r1.is_ok()
+    if r1.arena.stmts[r1.program.body[0].id].kind is .FuncDecl(fd) {
+        if fd.body is .Some(bid) {
+            if r1.arena.stmts[bid.id].kind is .Block(stmts) {
+                assert stmts.len() == 2
+                assert r1.arena.stmts[stmts[0].id].kind is .Return(.None)
+                assert r1.arena.stmts[stmts[1].id].kind is .Expr(_)
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+
+    // 2. Postfix `++` restricted production: `a\n++\nb` is `a; ++b;`
+    let r2 = parse("a\n++\nb", .Js)
+    assert r2.is_ok()
+    assert r2.program.body.len() == 2
+    if r2.arena.stmts[r2.program.body[1].id].kind is .Expr(eid) {
+        assert r2.arena.exprs[eid.id].kind is .Update { op: .Increment, prefix: true, .. }
+    } else {
+        assert false
+    }
+
+    // 3. ES6 `do { ... } while (cond) next()` without semicolon
+    let r3 = parse("do { run() } while (false) after()", .Js)
+    assert r3.is_ok()
+    assert r3.program.body.len() == 2
+
+    // 4. `break\nlabel` and `continue\nlabel` do NOT attach the next-line label
+    let r4 = parse("loop1: while (true) {\n  break\n  loop1\n}", .Js)
+    assert r4.is_ok()
+
+    // 5. `throw\nerr` MUST produce a syntax diagnostic
+    let r5 = parse("throw\nnew Error('boom')", .Js)
+    assert r5.errors.len() >= 1
+}
+
+test "js_arrow_functions_vs_parenthesized_expressions" {
+    let src = """
+        const a = x => x + 1
+        const b = () => ({ k: 1 })
+        const c = (x, y = 2, ...rest) => { return x + y + rest.length }
+        const d = async x => await fetch(x)
+        const e = async ({ a, b = 1 }, [c, d]) => a + b + c + d
+        const f = (1, 2, 3)
+        const g = (a = 5)
+        let p = 1, q = 2
+        ;[p, q] = [q, p]
+        ;({ p, q = 10 } = { p: 3 })
+    """
+    let r = parse(src, .Mjs)
+    assert r.is_ok()
+    assert r.program.body.len() >= 10
+    // Verify `f` is Paren(Sequence) and NOT ArrowFunc
+    if r.arena.stmts[r.program.body[5].id].kind is .VarDecl { decls, .. } {
+        if decls[0].init is .Some(eid) {
+            if r.arena.exprs[eid.id].kind is .Paren(inner) {
+                assert r.arena.exprs[inner.id].kind is .Sequence(_)
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "js_classes_private_static_blocks_accessors_decorators" {
+    let src = """
+        @sealed
+        @tag("v1")
+        class Counter extends Base {
+            #count = 0
+            static instances = 0
+            accessor label = "main"
+            static {
+                Counter.instances = 1
+            }
+            constructor(init = 0) {
+                super()
+                this.#count = init
+            }
+            get value() { return this.#count }
+            set value(v) { this.#count = v }
+            #inc() { this.#count += 1 }
+            hasBrand(obj) { return #count in obj }
+            async *stream() { yield await Promise.resolve(this.#count) }
+            [Symbol.toStringTag]() { return "Counter" }
+        }
+    """
+    let r = parse(src, .Mjs)
+    assert r.is_ok()
+    assert r.program.body.len() == 1
+    if r.arena.stmts[r.program.body[0].id].kind is .ClassDecl(cd) {
+        assert cd.decorators.len() == 2
+        assert cd.body.len() == 11
+    } else {
+        assert false
+    }
+}
+
+test "js_control_flow_loops_and_for_in_of_await" {
+    let src = """
+        if (a) { b() } else if (c) { d() } else { e() }
+        for (let i = 0; i < 10; i++) { if (i === 5) continue; if (i === 8) break }
+        for (const k in obj) { console.log(k) }
+        for (const [k, v] of entries) { sum += v }
+        async function drain(src) {
+            for await (const chunk of src) { out.push(chunk) }
+        }
+        switch (x) {
+            case 1:
+            case 2:
+                hit(); break
+            default:
+                miss()
+        }
+        try { risky() } catch { fallback() } finally { cleanup() }
+        outer: while (running) { break outer }
+        debugger
+    """
+    let r = parse(src, .Mjs)
+    assert r.is_ok()
+    assert r.program.body.len() == 9
+}
+
+test "js_modules_imports_exports_dynamic_and_meta" {
+    let src = """
+        "use strict"
+        import defaultVal, { a, b as c, "weird-key" as d } from "./mod.js" with { type: "json" }
+        import * as ns from "./ns.js"
+        import "./polyfill.js"
+        export const answer = 42
+        export { a, c as renamed } from "./re.js"
+        export * as utils from "./utils.js"
+        export * from "./all.js"
+        export default async function main() {
+            const url = import.meta.url
+            const mod = await import("./lazy.js", { with: { type: "json" } })
+            return mod?.default?.(url) ?? new.target
+        }
+    """
+    let r = parse(src, .Mjs)
+    assert r.is_ok()
+    assert r.program.directives.len() == 1
+    assert r.program.directives[0].value == "use strict"
+    assert r.program.body.len() == 8
+}
+
+test "js_optional_chaining_spread_and_object_methods" {
+    let src = r#"
+        const res = user?.profile?.addresses?.[0]?.format?.("short") ?? "none"
+        const obj = {
+            a,
+            b: 2,
+            ...extra,
+            get x() { return this.a },
+            set x(v) { this.a = v },
+            async fetch(id) { return await api(id) },
+            *items() { yield* [1, 2, 3] },
+            async *aitems() { yield 1 },
+            [key]: "dynamic",
+        }
+        const arr = [1, , ...items, 4]
+        const tagged = sql`SELECT * FROM users WHERE id = ${id}`
+    "#
+    let r = parse(src, .Mjs)
+    assert r.is_ok()
+    assert r.program.body.len() == 4
+}

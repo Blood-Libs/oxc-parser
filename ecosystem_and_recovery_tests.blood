@@ -1,0 +1,369 @@
+/// Real-world JS/TS/TSX ecosystem fixtures, ESTree JSON schema validation,
+/// pretty-printer / minifier round-trip verification, and multi-error recovery tests.
+namespace oxc_parser
+
+test "ecosystem_react_tsx_component" {
+    let src = r#"
+        import React, { useState, useEffect, type FC, type ReactNode } from "react"
+
+        export interface TableColumn<T> {
+            readonly key: keyof T & string
+            header: string
+            render?: (value: T[keyof T], row: T) => ReactNode
+        }
+
+        export interface DataTableProps<T extends { id: string }> {
+            rows: readonly T[]
+            columns: readonly TableColumn<T>[]
+            onSelect?: (row: T) => void
+        }
+
+        export const DataTable = <T extends { id: string }>({
+            rows,
+            columns,
+            onSelect,
+        }: DataTableProps<T>): ReactNode => {
+            const [selectedId, setSelectedId] = useState<string | null>(null)
+            const [query, setQuery] = useState("")
+
+            useEffect(() => {
+                if (!rows.some((r) => r.id === selectedId)) {
+                    setSelectedId(null)
+                }
+            }, [rows, selectedId])
+
+            const filtered = rows.filter((row) =>
+                query.length === 0 ? true : String(row.id).includes(query)
+            )
+
+            return (
+                <section className="data-table" data-count={filtered.length}>
+                    <input
+                        type="search"
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        placeholder="Filter rows..."
+                    />
+                    <table>
+                        <thead>
+                            <tr>
+                                {columns.map((col) => (
+                                    <th key={col.key}>{col.header}</th>
+                                ))}
+                            </tr>
+                        </thead>
+                        <tbody>
+                            {filtered.map((row) => (
+                                <tr
+                                    key={row.id}
+                                    data-selected={row.id === selectedId}
+                                    onClick={() => {
+                                        setSelectedId(row.id)
+                                        onSelect?.(row)
+                                    }}
+                                >
+                                    {columns.map((col) => (
+                                        <td key={col.key}>
+                                            {col.render ? col.render(row[col.key], row) : String(row[col.key])}
+                                        </td>
+                                    ))}
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </section>
+            )
+        }
+    "#
+    let r = parse_path(src, "src/components/DataTable.tsx")
+    assert r.is_ok()
+    assert r.program.body.len() == 4
+    assert r.arena.node_count() > 80
+
+    // Verify ESTree JSON is valid RFC-8259 JSON via Blood std.json
+    let json = to_estree_json(r)
+    let pretty_json = std.json.format_pretty(json)?
+    assert pretty_json.contains("\"type\": \"Program\"")
+    assert pretty_json.contains("\"type\": \"JSXElement\"")
+    assert pretty_json.contains("\"type\": \"TSInterfaceDeclaration\"")
+}
+
+test "ecosystem_typescript_worker_router" {
+    let src = r#"
+        export type HttpMethod = "GET" | "POST" | "PUT" | "DELETE"
+        export type Handler<Env = Record<string, unknown>> = (
+            req: Request,
+            env: Env,
+            params: Record<string, string>,
+        ) => Promise<Response> | Response
+
+        interface Route<Env> {
+            method: HttpMethod
+            pattern: RegExp
+            keys: string[]
+            handler: Handler<Env>
+        }
+
+        export class Router<Env = Record<string, unknown>> {
+            readonly #routes: Route<Env>[] = []
+
+            add(method: HttpMethod, path: string, handler: Handler<Env>): this {
+                const keys: string[] = []
+                const regexSrc = path.replace(/:([a-zA-Z0-9_]+)/g, (_m, key: string) => {
+                    keys.push(key)
+                    return "([^/]+)"
+                })
+                this.#routes.push({
+                    method,
+                    pattern: new RegExp(`^${regexSrc}$`),
+                    keys,
+                    handler,
+                })
+                return this
+            }
+
+            async fetch(request: Request, env: Env): Promise<Response> {
+                const url = new URL(request.url)
+                for (const route of this.#routes) {
+                    if (route.method !== request.method) continue
+                    const match = route.pattern.exec(url.pathname)
+                    if (!match) continue
+                    const params: Record<string, string> = {}
+                    for (let i = 0; i < route.keys.length; i++) {
+                        params[route.keys[i]!] = decodeURIComponent(match[i + 1] ?? "")
+                    }
+                    return await route.handler(request, env, params)
+                }
+                return new Response("Not Found", { status: 404 })
+            }
+        }
+    "#
+    let r = parse_path(src, "src/router.ts")
+    assert r.is_ok()
+    assert r.program.body.len() == 4
+
+    // Round-trip via pretty-printer AND minifier
+    let printed = print_ast(r)
+    let reparsed = parse(printed, .Ts)
+    assert reparsed.is_ok()
+    assert reparsed.program.body.len() == 4
+
+    let minified = minify_ast(r)
+    assert minified.len() < printed.len()
+    let reparsed_min = parse(minified, .Ts)
+    assert reparsed_min.is_ok()
+    assert reparsed_min.program.body.len() == 4
+}
+
+test "estree_json_cursor_structural_validation" {
+    let src = "export const total: number = (1 + 2) * 3;"
+    let r = parse(src, .Ts)
+    assert r.is_ok()
+    let json = to_estree_json(r)
+    let cur = std.json.Cursor.new(std.bytes.of_str(json))
+    let root_type = cur.field("type")?.as_str()?
+    assert root_type == "Program"
+    let source_type = cur.field("sourceType")?.as_str()?
+    assert source_type == "module"
+
+    let pretty = to_estree_json_pretty(r)
+    assert pretty.contains("\"type\": \"ExportNamedDeclaration\"")
+    assert pretty.contains("\"type\": \"BinaryExpression\"")
+    assert pretty.contains("\"operator\": \"*\"")
+}
+
+test "printer_and_minifier_roundtrip_edge_cases" {
+    // Minifier must preserve required spacing (`a + +b`, `return x`, `a in b`, `typeof x`)
+    let src = r#"
+        function check(a, b, obj) {
+            const x = a + +b
+            const y = a - -b
+            const z = "k" in obj && typeof a === "number"
+            return x + y + (z ? 1 : 0)
+        }
+    "#
+    let r1 = parse(src, .Js)
+    assert r1.is_ok()
+    let min = minify_ast(r1)
+    assert min.contains("+ +")
+    assert min.contains("- -")
+    assert min.contains(" in ")
+    assert min.contains("typeof ")
+    assert min.contains("return ")
+    let r2 = parse(min, .Js)
+    assert r2.is_ok()
+    assert r2.program.body.len() == 1
+}
+
+test "error_recovery_multiple_diagnostics_single_pass" {
+    let src = r#"
+        const a = ;
+        function broken(x, ) {
+            const b = 1 + * 2
+            return (x + 1
+        }
+        const ok = 42
+        const bad2 = [1, 2
+        export const stillParsed = true
+    "#
+    let r = parse(src, .Mjs)
+    // Must collect multiple diagnostics instead of halting at the first syntax error!
+    assert r.errors.len() >= 3
+    // Must still recover and parse later valid statements (`const ok = 42`, `export const stillParsed = true`)
+    assert r.program.body.len() >= 4
+    // Rich formatting works on every collected diagnostic
+    for err in r.errors {
+        let txt = err.format_rich(src, "broken.mjs")
+        assert txt.contains("broken.mjs:")
+        assert txt.contains("^")
+    }
+}
+
+test "negative_diagnostics_invalid_targets_mismatched_jsx_escaped_keyword" {
+    // Invalid assignment target
+    let r1 = parse("1 + 2 = 3;", .Js)
+    assert r1.errors.len() >= 1
+
+    // Mismatched JSX closing tag
+    let r2 = parse("const x = <div><span>hi</div></span>;", .Jsx)
+    assert r2.errors.len() >= 1
+
+    // Unterminated block comment & unterminated string
+    let r3 = parse("const s = \"unterminated\n/* open forever", .Js)
+    assert r3.errors.len() >= 2
+
+    // Try without catch or finally
+    let r4 = parse("try { foo() }", .Js)
+    assert r4.errors.len() >= 1
+
+    // Escaped reserved keyword (`\u0069f` == `if`)
+    let r5 = parse("const \\u0069f = 1;", .Js)
+    assert r5.errors.len() >= 1
+
+    // Tagged template inside optional chain is forbidden by ES2020
+    let r6 = parse("const x = a?.b`hello`;", .Js)
+    assert r6.errors.len() >= 1
+
+    // Deep recursion protection (300 nested parens must diagnose instead of crashing)
+    let deep_buf = std.bytes.Bytes.new()
+    for _ in 0..300u64 { deep_buf.push_byte('(') }
+    deep_buf.push_byte('1')
+    for _ in 0..300u64 { deep_buf.push_byte(')') }
+    let deep_src = std.bytes.Bytes.into_str_lossy(move deep_buf)
+    let r7 = parse(deep_src, .Js)
+    assert r7.errors.len() >= 1
+}
+
+test "upstream_oxc_import_type_edge_cases" {
+    // Ported directly from `crates/oxc_parser/src/js/module.rs` (`test_parse_import_declaration`)
+    let cases: Vec<(str, ImportExportKind)> = [
+        ("import foo from 'bar';", .Value),
+        ("import type foo from 'bar';", .Type),
+        ("import type from 'bar';", .Value),
+        ("import type from from 'bar';", .Type),
+        ("import type type from 'bar';", .Type),
+        ("import type { type } from 'bar';", .Type),
+        ("import type, { bar } from 'foo';", .Value),
+        ("import type { from, type } from 'baz';", .Type),
+        ("import defaultItem, { type from, type } from 'baz';", .Value),
+        ("import { default as def } from 'mod';", .Value),
+    ]
+    for c in cases {
+        let r = parse(c.0, .Ts)
+        assert r.is_ok()
+        assert r.program.body.len() == 1
+        if r.arena.stmts[r.program.body[0].id].kind is .ImportDecl { import_kind, .. } {
+            assert import_kind == c.1
+        } else {
+            assert false
+        }
+    }
+    // Issue #11505: `import type from '../type.js'` in plain JS module
+    let js_r = parse("import type from '../type.js'", .Mjs)
+    assert js_r.is_ok()
+    assert js_r.program.body.len() == 1
+}
+
+test "ts_async_generic_arrows_and_this_parameters" {
+    let src = r#"
+        const fetchJson = async <T>(url: string, init?: RequestInit): Promise<T> => {
+            const res = await fetch(url, init)
+            return (await res.json()) as T
+        }
+        function onClick(this: HTMLElement, ev: MouseEvent): void {
+            this.classList.toggle("active")
+        }
+        const keywordsObj = { default: 1, class: 2, async: 3, get: 4, set: 5, static: 6, from: 7, of: 8 }
+        export { default } from "./index.js"
+    "#
+    let r = parse(src, .Ts)
+    assert r.is_ok()
+    assert r.program.body.len() == 4
+    let printed = print_ast(r)
+    let r2 = parse(printed, .Ts)
+    assert r2.is_ok()
+    assert r2.program.body.len() == 4
+}
+
+test "ecosystem_vite_esm_and_cjs_commonjs" {
+    let cjs = r#"
+        "use strict"
+        const path = require("node:path")
+        if (!process.env.CI) {
+            return module.exports = { root: path.resolve(__dirname) }
+        }
+        module.exports = { root: "." }
+    "#
+    let rc = parse_path(cjs, "config.cjs")
+    assert rc.is_ok()
+    assert rc.program.source_type == .Cjs
+    assert rc.program.directives.len() == 1
+    assert rc.program.body.len() == 3
+
+    let jsx_ternary = r#"
+        export const Badge = ({ ok, label }: { ok: boolean; label: string }) =>
+            ok ? <span className="ok">{label}</span> : <span className="err">{label}</span>
+    "#
+    let rt = parse_path(jsx_ternary, "Badge.tsx")
+    assert rt.is_ok()
+    let printed = print_ast(rt)
+    let rt2 = parse(printed, .Tsx)
+    assert rt2.is_ok()
+}
+
+test "ast_roundtrip_stress_js_ts_jsx" {
+    // Parse -> print -> re-parse -> minify -> re-parse across all 3 dialects
+    let js_src = r#"
+        class Ring<T> {
+            #buf = []
+            push(...xs) { this.#buf.push(...xs); return this }
+            *[Symbol.iterator]() { yield* this.#buf }
+        }
+    "#
+    let r_ts = parse(js_src, .Ts)
+    assert r_ts.is_ok()
+    let r_ts_p = parse(print_ast(r_ts), .Ts)
+    assert r_ts_p.is_ok()
+    let r_ts_m = parse(minify_ast(r_ts), .Ts)
+    assert r_ts_m.is_ok()
+
+    let tsx_src = r#"
+        export function Card<T extends { title: string }>({ item }: { item: T }) {
+            return (
+                <>
+                    <article data-id="1">
+                        <h2>{item.title}</h2>
+                        <slot />
+                    </article>
+                </>
+            )
+        }
+    "#
+    let r_tsx = parse(tsx_src, .Tsx)
+    assert r_tsx.is_ok()
+    let r_tsx_p = parse(print_ast(r_tsx), .Tsx)
+    assert r_tsx_p.is_ok()
+    let r_tsx_m = parse(minify_ast(r_tsx), .Tsx)
+    assert r_tsx_m.is_ok()
+}
+

@@ -1,0 +1,453 @@
+/// Core recursive-descent + Pratt parser state, context flags, checkpoints,
+/// ASI (Automatic Semicolon Insertion), error recovery, and public `parse` entrypoints.
+namespace oxc_parser
+
+/// Maximum nesting depth before emitting a recursion diagnostic to protect the stack.
+priv const MAX_PARSE_DEPTH: u64 = 256
+
+/// Grammar context flags matching ECMAScript `[In, Yield, Await, Return]` and TS modes.
+@derive(Copy, Eq, Show)
+pub struct ParserContext {
+    pub in_allowed: bool
+    pub in_yield: bool
+    pub in_await: bool
+    pub in_return: bool
+    pub in_ambient: bool
+    pub disallow_conditional_type: bool
+    pub in_decorator: bool
+}
+
+/// Default top-level context for a `SourceType`.
+priv fn default_context(st: SourceType) -> ParserContext {
+    ParserContext {
+        in_allowed: true,
+        in_yield: false,
+        in_await: st.is_module(),
+        in_return: st.is_commonjs(),
+        in_ambient: st.is_typescript_definition(),
+        disallow_conditional_type: false,
+        in_decorator: false,
+    }
+}
+
+/// Complete parser snapshot for lossless speculative backtracking (arrows, TS generics, TSX).
+priv struct ParserCheckpoint {
+    pub lex_cp: LexerCheckpoint
+    pub arena_cp: ArenaCheckpoint
+    pub tok: Token
+    pub cur_str: str
+    pub cur_extra: str
+    pub cur_cooked_ok: bool
+    pub cur_num: f64
+    pub prev_end: u64
+    pub errors_len: u64
+    pub ctx: ParserContext
+    pub depth: u64
+}
+
+/// Output of parsing a JS/TS/JSX source string.
+@derive(Eq, Show)
+pub struct ParseResult {
+    pub program: Program
+    pub arena: AstArena
+    pub comments: Vec<Comment>
+    pub errors: Vec<Diagnostic>
+}
+
+/// True when parsing completed without any diagnostic errors.
+pub fn ParseResult.is_ok(r: ParseResult) -> bool {
+    r.errors.len() == 0
+}
+
+/// Mutable parser engine driving the pull lexer and building into an `AstArena`.
+priv struct Parser {
+    pub lex: Lexer
+    pub arena: AstArena
+    pub source_type: SourceType
+    pub tok: Token
+    pub cur_str: str
+    pub cur_extra: str
+    pub cur_cooked_ok: bool
+    pub cur_num: f64
+    pub prev_end: u64
+    pub errors: Vec<Diagnostic>
+    pub ctx: ParserContext
+    pub depth: u64
+}
+
+/// Parse JavaScript, TypeScript, JSX, TSX, or `.d.ts` source text into a typed arena AST.
+pub fn parse(source: str, source_type: SourceType) -> ParseResult {
+    let lex = Lexer.new(source, source_type)
+    let first = lex.next_token()
+    let c_str = lex.cur_str.clone()
+    let c_extra = lex.cur_extra.clone()
+    let c_ok = lex.cur_cooked_ok
+    let c_num = lex.cur_num
+    let p = Parser {
+        lex: move lex,
+        arena: AstArena.new(),
+        source_type,
+        tok: first,
+        cur_str: move c_str,
+        cur_extra: move c_extra,
+        cur_cooked_ok: c_ok,
+        cur_num: c_num,
+        prev_end: 0,
+        errors: [],
+        ctx: default_context(source_type),
+        depth: 0,
+    }
+    let program = parse_program(mut p)
+    // Merge lexer diagnostics followed by parser diagnostics, ordered by span start.
+    let all_errors: Vec<Diagnostic> = []
+    for err in p.lex.errors {
+        all_errors.push(err.clone())
+    }
+    for err in p.errors {
+        all_errors.push(err.clone())
+    }
+    let comments = p.lex.comments
+    ParseResult {
+        program: move program,
+        arena: move p.arena,
+        comments: move comments,
+        errors: move all_errors,
+    }
+}
+
+/// Parse source text, inferring `SourceType` from `path` (e.g. `"app.tsx"`, `"index.d.ts"`).
+pub fn parse_path(source: str, path: str) -> ParseResult {
+    parse(source, SourceType.from_path(path))
+}
+
+// ---------------------------------------------------------------------------
+// Cursor, Sync & Checkpoint Primitives
+// ---------------------------------------------------------------------------
+
+priv fn sync_cur_payload(mut p: Parser, tok: Token) {
+    p.tok = tok
+    p.cur_str = p.lex.cur_str.clone()
+    p.cur_extra = p.lex.cur_extra.clone()
+    p.cur_cooked_ok = p.lex.cur_cooked_ok
+    p.cur_num = p.lex.cur_num
+}
+
+priv fn p_checkpoint(p: Parser) -> ParserCheckpoint {
+    ParserCheckpoint {
+        lex_cp: p.lex.checkpoint(),
+        arena_cp: p.arena.checkpoint(),
+        tok: p.tok,
+        cur_str: p.cur_str.clone(),
+        cur_extra: p.cur_extra.clone(),
+        cur_cooked_ok: p.cur_cooked_ok,
+        cur_num: p.cur_num,
+        prev_end: p.prev_end,
+        errors_len: p.errors.len(),
+        ctx: p.ctx,
+        depth: p.depth,
+    }
+}
+
+priv fn p_rewind(mut p: Parser, cp: ParserCheckpoint) {
+    p.lex.rewind(cp.lex_cp)
+    p.arena.rewind(cp.arena_cp)
+    p.tok = cp.tok
+    p.cur_str = cp.cur_str.clone()
+    p.cur_extra = cp.cur_extra.clone()
+    p.cur_cooked_ok = cp.cur_cooked_ok
+    p.cur_num = cp.cur_num
+    p.prev_end = cp.prev_end
+    p.errors.truncate(cp.errors_len)
+    p.ctx = cp.ctx
+    p.depth = cp.depth
+}
+
+priv fn p_kind(p: Parser) -> TokenKind {
+    p.tok.kind
+}
+
+priv fn p_at(p: Parser, kind: TokenKind) -> bool {
+    p.tok.kind == kind
+}
+
+priv fn p_start(p: Parser) -> u64 {
+    p.tok.span.start
+}
+
+priv fn p_end_span(p: Parser, start: u64) -> Span {
+    let end = if p.prev_end >= start { p.prev_end } else { start }
+    Span.new(start, end)
+}
+
+priv fn p_cur_text(p: Parser) -> str {
+    if p.tok.escaped || p.tok.kind is .Str | .RegExp | .JsxText | .PrivateIdent {
+        return p.cur_str.clone()
+    }
+    p.tok.span.source_text(p.lex.source).clone()
+}
+
+priv fn p_advance(mut p: Parser) {
+    p.prev_end = p.tok.span.end
+    let next = p.lex.next_token()
+    sync_cur_payload(mut p, next)
+}
+
+priv fn p_advance_keyword(mut p: Parser) {
+    if p.tok.escaped && (p.tok.kind.is_reserved_keyword() || p.tok.kind.is_contextual_keyword()) {
+        p_error(mut p, "keyword cannot contain unicode escape sequences", p.tok.span)
+    }
+    p_advance(mut p)
+}
+
+priv fn p_eat(mut p: Parser, kind: TokenKind) -> bool {
+    if p.tok.kind == kind {
+        p_advance_keyword(mut p)
+        return true
+    }
+    false
+}
+
+priv fn p_expect(mut p: Parser, kind: TokenKind) -> bool {
+    if p.tok.kind == kind {
+        p_advance_keyword(mut p)
+        return true
+    }
+    let want = kind.label()
+    let got = p.tok.kind.label()
+    p_error(mut p, "expected '$want', found '$got'", p.tok.span)
+    false
+}
+
+priv fn p_expect_closing(mut p: Parser, kind: TokenKind, open_span: Span) -> bool {
+    if p.tok.kind == kind {
+        p_advance(mut p)
+        return true
+    }
+    let want = kind.label()
+    let got = p.tok.kind.label()
+    p_error_help(
+        mut p,
+        "expected closing '$want', found '$got'",
+        p.tok.span,
+        "opening delimiter was at byte ${open_span.start}",
+    )
+    false
+}
+
+priv fn p_peek_kind(mut p: Parser) -> TokenKind {
+    let cp = p.lex.checkpoint()
+    let saved_str = p.lex.cur_str.clone()
+    let saved_extra = p.lex.cur_extra.clone()
+    let saved_ok = p.lex.cur_cooked_ok
+    let saved_num = p.lex.cur_num
+    let next = p.lex.next_token()
+    p.lex.rewind(cp)
+    p.lex.cur_str = move saved_str
+    p.lex.cur_extra = move saved_extra
+    p.lex.cur_cooked_ok = saved_ok
+    p.lex.cur_num = saved_num
+    next.kind
+}
+
+priv fn p_peek_token(mut p: Parser) -> Token {
+    let cp = p.lex.checkpoint()
+    let saved_str = p.lex.cur_str.clone()
+    let saved_extra = p.lex.cur_extra.clone()
+    let saved_ok = p.lex.cur_cooked_ok
+    let saved_num = p.lex.cur_num
+    let next = p.lex.next_token()
+    p.lex.rewind(cp)
+    p.lex.cur_str = move saved_str
+    p.lex.cur_extra = move saved_extra
+    p.lex.cur_cooked_ok = saved_ok
+    p.lex.cur_num = saved_num
+    next
+}
+
+// ---------------------------------------------------------------------------
+// Contextual Re-Lexing Bridges
+// ---------------------------------------------------------------------------
+
+priv fn p_re_lex_regex(mut p: Parser) {
+    let tok = p.lex.re_lex_regex(p.tok)
+    sync_cur_payload(mut p, tok)
+}
+
+priv fn p_re_lex_template_tail(mut p: Parser) {
+    if p.tok.kind is .RBrace {
+        let tok = p.lex.re_lex_template_tail(p.tok)
+        sync_cur_payload(mut p, tok)
+    }
+}
+
+priv fn p_re_lex_right_angle(mut p: Parser) {
+    if p.tok.kind is .ShiftRight | .ShiftRight3 | .GtEq | .ShiftRightEq | .ShiftRight3Eq {
+        let tok = p.lex.re_lex_right_angle(p.tok)
+        p.tok = tok
+    }
+}
+
+priv fn p_re_lex_left_angle(mut p: Parser) {
+    if p.tok.kind is .ShiftLeft | .ShiftLeftEq {
+        let tok = p.lex.re_lex_left_angle(p.tok)
+        p.tok = tok
+    }
+}
+
+priv fn p_advance_jsx_child(mut p: Parser) {
+    p.prev_end = p.tok.span.end
+    let next = p.lex.next_jsx_child()
+    sync_cur_payload(mut p, next)
+}
+
+priv fn p_advance_jsx_attr_value(mut p: Parser) {
+    p.prev_end = p.tok.span.end
+    let next = p.lex.next_jsx_attr_value()
+    sync_cur_payload(mut p, next)
+}
+
+priv fn p_continue_jsx_ident(mut p: Parser) {
+    let next = p.lex.continue_jsx_ident(p.tok)
+    sync_cur_payload(mut p, next)
+}
+
+// ---------------------------------------------------------------------------
+// Automatic Semicolon Insertion (ECMA-262 §12.9)
+// ---------------------------------------------------------------------------
+
+priv fn p_can_insert_semicolon(p: Parser) -> bool {
+    p.tok.kind is .Semicolon | .RBrace | .Eof || p.tok.has_newline_before
+}
+
+priv fn p_asi(mut p: Parser) {
+    if p_eat(mut p, .Semicolon) {
+        return
+    }
+    if p_can_insert_semicolon(p) {
+        return
+    }
+    let got = p.tok.kind.label()
+    p_error(mut p, "expected ';' or line break, found '$got'", Span.empty(p.prev_end))
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics & Error Recovery
+// ---------------------------------------------------------------------------
+
+priv fn p_error(mut p: Parser, msg: str, span: Span) {
+    p.errors.push(Diagnostic.error(msg, span))
+}
+
+priv fn p_error_help(mut p: Parser, msg: str, span: Span, help: str) {
+    p.errors.push(Diagnostic.error_with_help(msg, span, help))
+}
+
+priv fn p_enter_depth(mut p: Parser) -> bool {
+    if p.depth >= MAX_PARSE_DEPTH {
+        p_error(mut p, "maximum parser nesting depth exceeded", p.tok.span)
+        return false
+    }
+    p.depth += 1
+    true
+}
+
+priv fn p_leave_depth(mut p: Parser) {
+    if p.depth > 0 {
+        p.depth -= 1
+    }
+}
+
+/// Advance tokens during error recovery until a safe statement boundary is reached.
+priv fn p_recover_stmt(mut p: Parser, start_pos: u64) {
+    // Guarantee at least one token consumed if stuck at the exact starting position.
+    if p.tok.span.start == start_pos && !(p.tok.kind is .Eof | .RBrace) {
+        p_advance(mut p)
+    }
+    while !(p.tok.kind is .Eof | .RBrace) {
+        if p.tok.kind is .Semicolon {
+            p_advance(mut p)
+            return
+        }
+        if p.tok.has_newline_before {
+            return
+        }
+        if p.tok.kind is .Function | .Class | .Const | .Let | .Var | .If | .For | .While | .Do
+            | .Switch | .Try | .Return | .Throw | .Import | .Export | .Interface | .Enum | .Debugger
+        {
+            return
+        }
+        p_advance(mut p)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Common Identifier & Property Key Helpers
+// ---------------------------------------------------------------------------
+
+priv fn p_is_ts(p: Parser) -> bool {
+    p.source_type.is_typescript()
+}
+
+priv fn p_is_jsx(p: Parser) -> bool {
+    p.source_type.is_jsx()
+}
+
+priv fn p_parse_ident_name(mut p: Parser) -> Ident {
+    let sp = p.tok.span
+    if p.tok.kind.is_identifier_name() {
+        let name = p_cur_text(p)
+        p_advance(mut p)
+        return Ident { name: move name, span: sp }
+    }
+    let got = p.tok.kind.label()
+    p_error(mut p, "expected identifier, found '$got'", sp)
+    Ident { name: "", span: sp }
+}
+
+priv fn p_parse_binding_ident(mut p: Parser) -> Ident {
+    let sp = p.tok.span
+    if p.tok.kind.is_binding_identifier() {
+        let name = p_cur_text(p)
+        p_advance(mut p)
+        return Ident { name: move name, span: sp }
+    }
+    let got = p.tok.kind.label()
+    p_error(mut p, "expected binding identifier, found '$got'", sp)
+    Ident { name: "", span: sp }
+}
+
+priv fn p_parse_prop_key(mut p: Parser) -> PropKey {
+    let sp = p.tok.span
+    match p.tok.kind {
+        .LBrack => {
+            p_advance(mut p)
+            let saved_in = p.ctx.in_allowed
+            p.ctx.in_allowed = true
+            let expr = parse_assignment_expr(mut p)
+            p.ctx.in_allowed = saved_in
+            let _ = p_expect_closing(mut p, .RBrack, sp)
+            .Computed(expr)
+        },
+        .Str => {
+            let val = p.cur_str.clone()
+            let raw = p.cur_extra.clone()
+            p_advance(mut p)
+            .Str { value: move val, raw: move raw, span: sp }
+        },
+        .Number => {
+            let raw = p.cur_str.clone()
+            let val = p.cur_num
+            p_advance(mut p)
+            .Num { raw: move raw, value: val, span: sp }
+        },
+        .PrivateIdent => {
+            let name = p.cur_str.clone()
+            p_advance(mut p)
+            .PrivateIdent(Ident { name: move name, span: sp })
+        },
+        _ => {
+            let id = p_parse_ident_name(mut p)
+            .Ident(move id)
+        },
+    }
+}

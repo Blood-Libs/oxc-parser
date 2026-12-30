@@ -1,0 +1,1622 @@
+/// Pretty-printer and basic minifier rendering the typed JS/TS/JSX AST back into source text.
+namespace oxc_parser
+
+/// Formatting options for AST code generation.
+@derive(Copy, Eq, Show)
+pub struct PrintOptions {
+    pub minify: bool
+    pub indent_width: u64
+}
+
+/// Default pretty-print options (`minify: false`, 2-space indentation).
+pub fn PrintOptions.pretty() -> PrintOptions {
+    PrintOptions { minify: false, indent_width: 2 }
+}
+
+/// Compact minifier options (`minify: true`, zero indentation).
+pub fn PrintOptions.minified() -> PrintOptions {
+    PrintOptions { minify: true, indent_width: 0 }
+}
+
+/// Pretty-print a parsed AST back into clean, formatted JS/TS/JSX source code.
+pub fn print_ast(result: ParseResult) -> str {
+    print_ast_with(result, PrintOptions.pretty())
+}
+
+/// Minify a parsed AST into compact single-line JS/TS/JSX source code.
+pub fn minify_ast(result: ParseResult) -> str {
+    print_ast_with(result, PrintOptions.minified())
+}
+
+/// Render a parsed AST using custom `PrintOptions`.
+pub fn print_ast_with(result: ParseResult, options: PrintOptions) -> str {
+    let pr = Printer {
+        out: std.bytes.Bytes.new(),
+        options,
+        indent: 0,
+    }
+    pr_program(mut pr, result.program, result.arena)
+    std.bytes.Bytes.into_str_lossy(move pr.out)
+}
+
+priv struct Printer {
+    pub out: std.bytes.Bytes
+    pub options: PrintOptions
+    pub indent: u64
+}
+
+priv fn pr_str(mut pr: Printer, s: str) {
+    pr.out.push_str(s)
+}
+
+priv fn pr_byte(mut pr: Printer, b: u8) {
+    pr.out.push_byte(b)
+}
+
+priv fn pr_sp(mut pr: Printer) {
+    if !pr.options.minify {
+        pr.out.push_byte(' ')
+    }
+}
+
+priv fn pr_nl(mut pr: Printer) {
+    if !pr.options.minify {
+        pr.out.push_byte('\n')
+    }
+}
+
+priv fn pr_indent(mut pr: Printer) {
+    if !pr.options.minify {
+        let total = pr.indent * pr.options.indent_width
+        let i: u64 = 0
+        while i < total {
+            pr.out.push_byte(' ')
+            i += 1
+        }
+    }
+}
+
+priv fn pr_sep(mut pr: Printer) {
+    if pr.options.minify {
+        pr.out.push_byte(',')
+    } else {
+        pr.out.push_str(", ")
+    }
+}
+
+/// Ensure a space when printing consecutive `+` or `-` so `+ +` does not fuse into `++`.
+priv fn pr_safe_space_before_sign(mut pr: Printer, next_ch: u8) {
+    if pr.out.len() > 0 {
+        let prev = pr.out.byte(pr.out.len() - 1)
+        if prev == next_ch {
+            pr.out.push_byte(' ')
+        }
+    }
+}
+
+priv fn pr_prop_key(mut pr: Printer, arena: AstArena, key: PropKey) {
+    match key {
+        .Ident(id) => pr_str(mut pr, id.name),
+        .PrivateIdent(id) => { pr_byte(mut pr, '#'); pr_str(mut pr, id.name) },
+        .Str { raw, .. } => pr_str(mut pr, raw),
+        .Num { raw, .. } => pr_str(mut pr, raw),
+        .Computed(eid) => {
+            pr_byte(mut pr, '[')
+            pr_expr(mut pr, arena, eid)
+            pr_byte(mut pr, ']')
+        },
+    }
+}
+
+priv fn pr_entity_name(mut pr: Printer, name: TsEntityName) {
+    let i: u64 = 0
+    for part in name.parts {
+        if i > 0 { pr_byte(mut pr, '.') }
+        pr_str(mut pr, part.name)
+        i += 1
+    }
+}
+
+priv fn pr_opt_type_params(mut pr: Printer, arena: AstArena, opt: Option<Vec<TypeParamId>>) {
+    if opt is .Some(tps) {
+        pr_byte(mut pr, '<')
+        let i: u64 = 0
+        for tpid in tps {
+            if i > 0 { pr_sep(mut pr) }
+            let tp = arena.type_params[tpid.id]
+            if tp.is_const { pr_str(mut pr, "const ") }
+            if tp.is_in { pr_str(mut pr, "in ") }
+            if tp.is_out { pr_str(mut pr, "out ") }
+            pr_str(mut pr, tp.name.name)
+            if tp.constraint is .Some(c) {
+                pr_str(mut pr, " extends ")
+                pr_type(mut pr, arena, c)
+            }
+            if tp.default_type is .Some(d) {
+                pr_sp(mut pr)
+                pr_byte(mut pr, '=')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, d)
+            }
+            i += 1
+        }
+        pr_byte(mut pr, '>')
+    }
+}
+
+priv fn pr_opt_type_args(mut pr: Printer, arena: AstArena, opt: Option<Vec<TypeId>>) {
+    if opt is .Some(targs) {
+        pr_byte(mut pr, '<')
+        let i: u64 = 0
+        for tid in targs {
+            if i > 0 { pr_sep(mut pr) }
+            pr_type(mut pr, arena, tid)
+            i += 1
+        }
+        pr_byte(mut pr, '>')
+    }
+}
+
+priv fn pr_params(mut pr: Printer, arena: AstArena, params: Vec<ParamId>) {
+    pr_byte(mut pr, '(')
+    let i: u64 = 0
+    for pid in params {
+        if i > 0 { pr_sep(mut pr) }
+        let param = arena.params[pid.id]
+        for dec in param.decorators {
+            pr_byte(mut pr, '@')
+            pr_expr(mut pr, arena, dec)
+            pr_byte(mut pr, ' ')
+        }
+        if param.accessibility is .Some(acc) {
+            pr_str(mut pr, acc.as_str())
+            pr_byte(mut pr, ' ')
+        }
+        if param.is_override { pr_str(mut pr, "override ") }
+        if param.is_readonly { pr_str(mut pr, "readonly ") }
+        pr_pat(mut pr, arena, param.pat)
+        i += 1
+    }
+    pr_byte(mut pr, ')')
+}
+
+// ---------------------------------------------------------------------------
+// Program & Statements
+// ---------------------------------------------------------------------------
+
+priv fn pr_program(mut pr: Printer, prog: Program, arena: AstArena) {
+    if prog.hashbang is .Some(hb) {
+        pr_str(mut pr, "#!")
+        pr_str(mut pr, hb)
+        pr_byte(mut pr, '\n')
+    }
+    for d in prog.directives {
+        pr_str(mut pr, d.raw)
+        pr_byte(mut pr, ';')
+        pr_nl(mut pr)
+    }
+    let i: u64 = 0
+    for sid in prog.body {
+        if i > 0 { pr_nl(mut pr) }
+        pr_stmt(mut pr, arena, sid)
+        i += 1
+    }
+}
+
+priv fn pr_stmt(mut pr: Printer, arena: AstArena, sid: StmtId) {
+    let stmt = arena.stmts[sid.id]
+    match stmt.kind {
+        .Empty => pr_byte(mut pr, ';'),
+        .Expr(eid) => {
+            pr_expr(mut pr, arena, eid)
+            pr_byte(mut pr, ';')
+        },
+        .Block(stmts) => {
+            pr_byte(mut pr, '{')
+            if stmts.len() > 0 {
+                pr_nl(mut pr)
+                pr.indent += 1
+                let i: u64 = 0
+                for s in stmts {
+                    if i > 0 { pr_nl(mut pr) }
+                    pr_indent(mut pr)
+                    pr_stmt(mut pr, arena, s)
+                    i += 1
+                }
+                pr.indent -= 1
+                pr_nl(mut pr)
+                pr_indent(mut pr)
+            }
+            pr_byte(mut pr, '}')
+        },
+        .VarDecl { kind, decls, declare } => {
+            if declare { pr_str(mut pr, "declare ") }
+            pr_str(mut pr, kind.as_str())
+            pr_byte(mut pr, ' ')
+            pr_var_decls(mut pr, arena, decls)
+            pr_byte(mut pr, ';')
+        },
+        .FuncDecl(f) => pr_func(mut pr, arena, f, true),
+        .ClassDecl(c) => pr_class(mut pr, arena, c),
+        .If { cond, consequent, alternate } => {
+            pr_str(mut pr, "if")
+            pr_sp(mut pr)
+            pr_byte(mut pr, '(')
+            pr_expr(mut pr, arena, cond)
+            pr_byte(mut pr, ')')
+            pr_sp(mut pr)
+            pr_stmt(mut pr, arena, consequent)
+            if alternate is .Some(alt) {
+                pr_sp(mut pr)
+                pr_str(mut pr, "else ")
+                pr_stmt(mut pr, arena, alt)
+            }
+        },
+        .Switch { discriminant, cases } => {
+            pr_str(mut pr, "switch")
+            pr_sp(mut pr)
+            pr_byte(mut pr, '(')
+            pr_expr(mut pr, arena, discriminant)
+            pr_byte(mut pr, ')')
+            pr_sp(mut pr)
+            pr_byte(mut pr, '{')
+            pr_nl(mut pr)
+            pr.indent += 1
+            for c in cases {
+                pr_indent(mut pr)
+                if c.cond is .Some(ce) {
+                    pr_str(mut pr, "case ")
+                    pr_expr(mut pr, arena, ce)
+                    pr_byte(mut pr, ':')
+                } else {
+                    pr_str(mut pr, "default:")
+                }
+                pr_nl(mut pr)
+                pr.indent += 1
+                for cs in c.consequent {
+                    pr_indent(mut pr)
+                    pr_stmt(mut pr, arena, cs)
+                    pr_nl(mut pr)
+                }
+                pr.indent -= 1
+            }
+            pr.indent -= 1
+            pr_indent(mut pr)
+            pr_byte(mut pr, '}')
+        },
+        .While { cond, body } => {
+            pr_str(mut pr, "while")
+            pr_sp(mut pr)
+            pr_byte(mut pr, '(')
+            pr_expr(mut pr, arena, cond)
+            pr_byte(mut pr, ')')
+            pr_sp(mut pr)
+            pr_stmt(mut pr, arena, body)
+        },
+        .DoWhile { body, cond } => {
+            pr_str(mut pr, "do ")
+            pr_stmt(mut pr, arena, body)
+            pr_sp(mut pr)
+            pr_str(mut pr, "while")
+            pr_sp(mut pr)
+            pr_byte(mut pr, '(')
+            pr_expr(mut pr, arena, cond)
+            pr_str(mut pr, ");")
+        },
+        .For { init, cond, update, body } => {
+            pr_str(mut pr, "for")
+            pr_sp(mut pr)
+            pr_byte(mut pr, '(')
+            match init {
+                .None => {},
+                .Some(.VarDecl(vs)) => pr_var_inline(mut pr, arena, vs),
+                .Some(.Expr(ei)) => pr_expr(mut pr, arena, ei),
+            }
+            pr_byte(mut pr, ';')
+            if cond is .Some(ce) {
+                pr_sp(mut pr)
+                pr_expr(mut pr, arena, ce)
+            }
+            pr_byte(mut pr, ';')
+            if update is .Some(ue) {
+                pr_sp(mut pr)
+                pr_expr(mut pr, arena, ue)
+            }
+            pr_byte(mut pr, ')')
+            pr_sp(mut pr)
+            pr_stmt(mut pr, arena, body)
+        },
+        .ForIn { left, right, body } => {
+            pr_str(mut pr, "for")
+            pr_sp(mut pr)
+            pr_byte(mut pr, '(')
+            match left {
+                .VarDecl(vs) => pr_var_inline(mut pr, arena, vs),
+                .Pat(pid) => pr_pat(mut pr, arena, pid),
+            }
+            pr_str(mut pr, " in ")
+            pr_expr(mut pr, arena, right)
+            pr_byte(mut pr, ')')
+            pr_sp(mut pr)
+            pr_stmt(mut pr, arena, body)
+        },
+        .ForOf { left, right, body, is_await } => {
+            pr_str(mut pr, if is_await { "for await" } else { "for" })
+            pr_sp(mut pr)
+            pr_byte(mut pr, '(')
+            match left {
+                .VarDecl(vs) => pr_var_inline(mut pr, arena, vs),
+                .Pat(pid) => pr_pat(mut pr, arena, pid),
+            }
+            pr_str(mut pr, " of ")
+            pr_expr(mut pr, arena, right)
+            pr_byte(mut pr, ')')
+            pr_sp(mut pr)
+            pr_stmt(mut pr, arena, body)
+        },
+        .Return(arg) => {
+            pr_str(mut pr, "return")
+            if arg is .Some(e) {
+                pr_byte(mut pr, ' ')
+                pr_expr(mut pr, arena, e)
+            }
+            pr_byte(mut pr, ';')
+        },
+        .Break(label) => {
+            pr_str(mut pr, "break")
+            if label is .Some(l) {
+                pr_byte(mut pr, ' ')
+                pr_str(mut pr, l.name)
+            }
+            pr_byte(mut pr, ';')
+        },
+        .Continue(label) => {
+            pr_str(mut pr, "continue")
+            if label is .Some(l) {
+                pr_byte(mut pr, ' ')
+                pr_str(mut pr, l.name)
+            }
+            pr_byte(mut pr, ';')
+        },
+        .Throw(arg) => {
+            pr_str(mut pr, "throw ")
+            pr_expr(mut pr, arena, arg)
+            pr_byte(mut pr, ';')
+        },
+        .Try { block, handler, finalizer } => {
+            pr_str(mut pr, "try")
+            pr_sp(mut pr)
+            pr_stmt(mut pr, arena, block)
+            if handler is .Some(h) {
+                pr_sp(mut pr)
+                pr_str(mut pr, "catch")
+                if h.param is .Some(pid) {
+                    pr_sp(mut pr)
+                    pr_byte(mut pr, '(')
+                    pr_pat(mut pr, arena, pid)
+                    pr_byte(mut pr, ')')
+                }
+                pr_sp(mut pr)
+                pr_stmt(mut pr, arena, h.body)
+            }
+            if finalizer is .Some(f) {
+                pr_sp(mut pr)
+                pr_str(mut pr, "finally")
+                pr_sp(mut pr)
+                pr_stmt(mut pr, arena, f)
+            }
+        },
+        .With { object, body } => {
+            pr_str(mut pr, "with")
+            pr_sp(mut pr)
+            pr_byte(mut pr, '(')
+            pr_expr(mut pr, arena, object)
+            pr_byte(mut pr, ')')
+            pr_sp(mut pr)
+            pr_stmt(mut pr, arena, body)
+        },
+        .Labeled { label, body } => {
+            pr_str(mut pr, label.name)
+            pr_byte(mut pr, ':')
+            pr_sp(mut pr)
+            pr_stmt(mut pr, arena, body)
+        },
+        .Debugger => pr_str(mut pr, "debugger;"),
+        .ImportDecl { specifiers, source, import_kind, attributes, .. } => {
+            pr_str(mut pr, "import ")
+            if import_kind is .Type { pr_str(mut pr, "type ") }
+            if specifiers.len() > 0 {
+                let has_default = false
+                let has_named = false
+                for s in specifiers {
+                    if s is .Default { .. } { has_default = true }
+                    if s is .Named { .. } { has_named = true }
+                }
+                let wrote_any = false
+                for s in specifiers {
+                    if s is .Default { local, .. } {
+                        pr_str(mut pr, local.name)
+                        wrote_any = true
+                    }
+                }
+                for s in specifiers {
+                    if s is .Namespace { local, .. } {
+                        if wrote_any { pr_sep(mut pr) }
+                        pr_str(mut pr, "* as ")
+                        pr_str(mut pr, local.name)
+                        wrote_any = true
+                    }
+                }
+                if has_named {
+                    if wrote_any { pr_sep(mut pr) }
+                    pr_byte(mut pr, '{')
+                    pr_sp(mut pr)
+                    let ni: u64 = 0
+                    for s in specifiers {
+                        if s is .Named { imported, local, kind, .. } {
+                            if ni > 0 { pr_sep(mut pr) }
+                            if kind is .Type { pr_str(mut pr, "type ") }
+                            pr_str(mut pr, imported.name)
+                            if imported.name != local.name {
+                                pr_str(mut pr, " as ")
+                                pr_str(mut pr, local.name)
+                            }
+                            ni += 1
+                        }
+                    }
+                    pr_sp(mut pr)
+                    pr_byte(mut pr, '}')
+                }
+                let _ = has_default
+                pr_str(mut pr, " from ")
+            }
+            std.json.push_str_with(mut pr.out, source, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+            pr_import_attrs(mut pr, attributes)
+            pr_byte(mut pr, ';')
+        },
+        .ExportNamedDecl { declaration, specifiers, source, export_kind, attributes } => {
+            pr_str(mut pr, "export ")
+            if declaration is .Some(d) {
+                pr_stmt(mut pr, arena, d)
+                return
+            }
+            if export_kind is .Type { pr_str(mut pr, "type ") }
+            pr_byte(mut pr, '{')
+            pr_sp(mut pr)
+            let i: u64 = 0
+            for s in specifiers {
+                if i > 0 { pr_sep(mut pr) }
+                if s.kind is .Type { pr_str(mut pr, "type ") }
+                pr_str(mut pr, s.local.name)
+                if s.local.name != s.exported.name {
+                    pr_str(mut pr, " as ")
+                    pr_str(mut pr, s.exported.name)
+                }
+                i += 1
+            }
+            pr_sp(mut pr)
+            pr_byte(mut pr, '}')
+            if source is .Some(src) {
+                pr_str(mut pr, " from ")
+                std.json.push_str_with(mut pr.out, src, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+                pr_import_attrs(mut pr, attributes)
+            }
+            pr_byte(mut pr, ';')
+        },
+        .ExportDefaultDecl { declaration } => {
+            pr_str(mut pr, "export default ")
+            match declaration {
+                .Stmt(ds) => pr_stmt(mut pr, arena, ds),
+                .Expr(de) => { pr_expr(mut pr, arena, de); pr_byte(mut pr, ';') },
+            }
+        },
+        .ExportAllDecl { exported, source, export_kind, attributes } => {
+            pr_str(mut pr, "export ")
+            if export_kind is .Type { pr_str(mut pr, "type ") }
+            pr_byte(mut pr, '*')
+            if exported is .Some(id) {
+                pr_str(mut pr, " as ")
+                pr_str(mut pr, id.name)
+            }
+            pr_str(mut pr, " from ")
+            std.json.push_str_with(mut pr.out, source, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+            pr_import_attrs(mut pr, attributes)
+            pr_byte(mut pr, ';')
+        },
+        .TsInterfaceDecl { id, type_params, extends_list, body, declare } => {
+            if declare { pr_str(mut pr, "declare ") }
+            pr_str(mut pr, "interface ")
+            pr_str(mut pr, id.name)
+            pr_opt_type_params(mut pr, arena, type_params)
+            if extends_list.len() > 0 {
+                pr_str(mut pr, " extends ")
+                pr_heritage_list(mut pr, arena, extends_list)
+            }
+            pr_sp(mut pr)
+            pr_ts_members_block(mut pr, arena, body)
+        },
+        .TsTypeAliasDecl { id, type_params, type_ann, declare } => {
+            if declare { pr_str(mut pr, "declare ") }
+            pr_str(mut pr, "type ")
+            pr_str(mut pr, id.name)
+            pr_opt_type_params(mut pr, arena, type_params)
+            pr_sp(mut pr)
+            pr_byte(mut pr, '=')
+            pr_sp(mut pr)
+            pr_type(mut pr, arena, type_ann)
+            pr_byte(mut pr, ';')
+        },
+        .TsEnumDecl { id, members, is_const, declare } => {
+            if declare { pr_str(mut pr, "declare ") }
+            if is_const { pr_str(mut pr, "const ") }
+            pr_str(mut pr, "enum ")
+            pr_str(mut pr, id.name)
+            pr_sp(mut pr)
+            pr_byte(mut pr, '{')
+            let i: u64 = 0
+            for m in members {
+                if i > 0 { pr_sep(mut pr) }
+                if m.name_is_str {
+                    std.json.push_str_with(mut pr.out, m.name, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+                } else {
+                    pr_str(mut pr, m.name)
+                }
+                if m.init is .Some(ie) {
+                    pr_sp(mut pr)
+                    pr_byte(mut pr, '=')
+                    pr_sp(mut pr)
+                    pr_expr(mut pr, arena, ie)
+                }
+                i += 1
+            }
+            pr_byte(mut pr, '}')
+        },
+        .TsModuleDecl { id, body, kind, declare } => {
+            if declare { pr_str(mut pr, "declare ") }
+            match kind {
+                .Namespace => {
+                    pr_str(mut pr, "namespace ")
+                    pr_module_name(mut pr, id)
+                },
+                .Module => {
+                    pr_str(mut pr, "module ")
+                    pr_module_name(mut pr, id)
+                },
+                .Global => pr_str(mut pr, "global"),
+            }
+            match body {
+                .None => pr_byte(mut pr, ';'),
+                .Some(.Nested(ns)) => {
+                    pr_byte(mut pr, '.')
+                    // Emit nested namespace tail
+                    let nstmt = arena.stmts[ns.id]
+                    if nstmt.kind is .TsModuleDecl { id: nid, body: nbody, .. } {
+                        pr_module_name(mut pr, nid)
+                        pr_nested_body(mut pr, arena, nbody)
+                    }
+                },
+                .Some(.Block(stmts)) => {
+                    pr_sp(mut pr)
+                    pr_byte(mut pr, '{')
+                    if stmts.len() > 0 {
+                        pr_nl(mut pr)
+                        pr.indent += 1
+                        let i: u64 = 0
+                        for s in stmts {
+                            if i > 0 { pr_nl(mut pr) }
+                            pr_indent(mut pr)
+                            pr_stmt(mut pr, arena, s)
+                            i += 1
+                        }
+                        pr.indent -= 1
+                        pr_nl(mut pr)
+                        pr_indent(mut pr)
+                    }
+                    pr_byte(mut pr, '}')
+                },
+            }
+        },
+        .TsImportEquals { id, module_ref, is_export, import_kind } => {
+            if is_export { pr_str(mut pr, "export ") }
+            pr_str(mut pr, "import ")
+            if import_kind is .Type { pr_str(mut pr, "type ") }
+            pr_str(mut pr, id.name)
+            pr_sp(mut pr)
+            pr_byte(mut pr, '=')
+            pr_sp(mut pr)
+            match module_ref {
+                .EntityName(en) => pr_entity_name(mut pr, en),
+                .ExternalRequire { source, .. } => {
+                    pr_str(mut pr, "require(")
+                    std.json.push_str_with(mut pr.out, source, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+                    pr_byte(mut pr, ')')
+                },
+            }
+            pr_byte(mut pr, ';')
+        },
+        .TsExportAssignment(eid) => {
+            pr_str(mut pr, "export = ")
+            pr_expr(mut pr, arena, eid)
+            pr_byte(mut pr, ';')
+        },
+        .TsNamespaceExport(id) => {
+            pr_str(mut pr, "export as namespace ")
+            pr_str(mut pr, id.name)
+            pr_byte(mut pr, ';')
+        },
+        .Error => pr_str(mut pr, "/*error*/"),
+    }
+}
+
+priv fn pr_module_name(mut pr: Printer, name: TsModuleName) {
+    match name {
+        .Ident(id) => pr_str(mut pr, id.name),
+        .Str { raw, .. } => pr_str(mut pr, raw),
+    }
+}
+
+priv fn pr_nested_body(mut pr: Printer, arena: AstArena, body: Option<TsModuleBody>) {
+    match body {
+        .None => pr_byte(mut pr, ';'),
+        .Some(.Nested(ns)) => {
+            pr_byte(mut pr, '.')
+            let nstmt = arena.stmts[ns.id]
+            if nstmt.kind is .TsModuleDecl { id: nid, body: nbody, .. } {
+                pr_module_name(mut pr, nid)
+                pr_nested_body(mut pr, arena, nbody)
+            }
+        },
+        .Some(.Block(stmts)) => {
+            pr_sp(mut pr)
+            pr_byte(mut pr, '{')
+            for s in stmts {
+                pr_nl(mut pr)
+                pr.indent += 1
+                pr_indent(mut pr)
+                pr_stmt(mut pr, arena, s)
+                pr.indent -= 1
+            }
+            pr_nl(mut pr)
+            pr_indent(mut pr)
+            pr_byte(mut pr, '}')
+        },
+    }
+}
+
+priv fn pr_import_attrs(mut pr: Printer, attrs: Vec<ImportAttr>) {
+    if attrs.len() == 0 {
+        return
+    }
+    pr_str(mut pr, " with {")
+    let i: u64 = 0
+    for a in attrs {
+        if i > 0 { pr_sep(mut pr) }
+        pr_str(mut pr, a.key)
+        pr_byte(mut pr, ':')
+        pr_sp(mut pr)
+        std.json.push_str_with(mut pr.out, a.value, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+        i += 1
+    }
+    pr_byte(mut pr, '}')
+}
+
+priv fn pr_var_inline(mut pr: Printer, arena: AstArena, vs: StmtId) {
+    let stmt = arena.stmts[vs.id]
+    if stmt.kind is .VarDecl { kind, decls, .. } {
+        pr_str(mut pr, kind.as_str())
+        pr_byte(mut pr, ' ')
+        pr_var_decls(mut pr, arena, decls)
+    }
+}
+
+priv fn pr_var_decls(mut pr: Printer, arena: AstArena, decls: Vec<VarDeclarator>) {
+    let i: u64 = 0
+    for d in decls {
+        if i > 0 { pr_sep(mut pr) }
+        pr_pat(mut pr, arena, d.pat)
+        if d.definite { pr_byte(mut pr, '!') }
+        if d.init is .Some(ie) {
+            pr_sp(mut pr)
+            pr_byte(mut pr, '=')
+            pr_sp(mut pr)
+            pr_expr(mut pr, arena, ie)
+        }
+        i += 1
+    }
+}
+
+priv fn pr_func(mut pr: Printer, arena: AstArena, f: FuncData, is_decl: bool) {
+    let _ = is_decl
+    if f.declare { pr_str(mut pr, "declare ") }
+    if f.is_async { pr_str(mut pr, "async ") }
+    pr_str(mut pr, "function")
+    if f.is_generator { pr_byte(mut pr, '*') }
+    if f.id is .Some(id) {
+        pr_byte(mut pr, ' ')
+        pr_str(mut pr, id.name)
+    }
+    pr_opt_type_params(mut pr, arena, f.type_params)
+    pr_params(mut pr, arena, f.params)
+    if f.return_type is .Some(rt) {
+        pr_byte(mut pr, ':')
+        pr_sp(mut pr)
+        pr_type(mut pr, arena, rt)
+    }
+    if f.body is .Some(bs) {
+        pr_sp(mut pr)
+        pr_stmt(mut pr, arena, bs)
+    } else {
+        pr_byte(mut pr, ';')
+    }
+}
+
+priv fn pr_heritage_list(mut pr: Printer, arena: AstArena, list: Vec<TsHeritage>) {
+    let i: u64 = 0
+    for h in list {
+        if i > 0 { pr_sep(mut pr) }
+        pr_expr(mut pr, arena, h.expr)
+        pr_opt_type_args(mut pr, arena, h.type_args)
+        i += 1
+    }
+}
+
+priv fn pr_class(mut pr: Printer, arena: AstArena, c: ClassData) {
+    for d in c.decorators {
+        pr_byte(mut pr, '@')
+        pr_expr(mut pr, arena, d)
+        pr_nl(mut pr)
+        if pr.options.minify { pr_byte(mut pr, ' ') } else { pr_indent(mut pr) }
+    }
+    if c.declare { pr_str(mut pr, "declare ") }
+    if c.is_abstract { pr_str(mut pr, "abstract ") }
+    pr_str(mut pr, "class")
+    if c.id is .Some(id) {
+        pr_byte(mut pr, ' ')
+        pr_str(mut pr, id.name)
+    }
+    pr_opt_type_params(mut pr, arena, c.type_params)
+    if c.super_class is .Some(sc) {
+        pr_str(mut pr, " extends ")
+        pr_expr(mut pr, arena, sc)
+        pr_opt_type_args(mut pr, arena, c.super_type_args)
+    }
+    if c.implements_list.len() > 0 {
+        pr_str(mut pr, " implements ")
+        pr_heritage_list(mut pr, arena, c.implements_list)
+    }
+    pr_sp(mut pr)
+    pr_byte(mut pr, '{')
+    if c.body.len() > 0 {
+        pr_nl(mut pr)
+        pr.indent += 1
+        let i: u64 = 0
+        for ceid in c.body {
+            if i > 0 { pr_nl(mut pr) }
+            pr_indent(mut pr)
+            pr_class_elem(mut pr, arena, ceid)
+            i += 1
+        }
+        pr.indent -= 1
+        pr_nl(mut pr)
+        pr_indent(mut pr)
+    }
+    pr_byte(mut pr, '}')
+}
+
+priv fn pr_class_elem(mut pr: Printer, arena: AstArena, ceid: ClassElemId) {
+    let elem = arena.class_elems[ceid.id]
+    match elem.kind {
+        .Empty => pr_byte(mut pr, ';'),
+        .StaticBlock(stmts) => {
+            pr_str(mut pr, "static")
+            pr_sp(mut pr)
+            pr_byte(mut pr, '{')
+            if stmts.len() > 0 {
+                pr_nl(mut pr)
+                pr.indent += 1
+                for s in stmts {
+                    pr_indent(mut pr)
+                    pr_stmt(mut pr, arena, s)
+                    pr_nl(mut pr)
+                }
+                pr.indent -= 1
+                pr_indent(mut pr)
+            }
+            pr_byte(mut pr, '}')
+        },
+        .IndexSignature { param_name, param_type, value_type, is_readonly, is_static } => {
+            if is_static { pr_str(mut pr, "static ") }
+            if is_readonly { pr_str(mut pr, "readonly ") }
+            pr_byte(mut pr, '[')
+            pr_str(mut pr, param_name.name)
+            pr_byte(mut pr, ':')
+            pr_sp(mut pr)
+            pr_type(mut pr, arena, param_type)
+            pr_str(mut pr, "]:")
+            pr_sp(mut pr)
+            pr_type(mut pr, arena, value_type)
+            pr_byte(mut pr, ';')
+        },
+        .Method { key, method_kind, func, is_static, is_abstract, is_override, is_optional, accessibility, decorators } => {
+            for d in decorators {
+                pr_byte(mut pr, '@')
+                pr_expr(mut pr, arena, d)
+                pr_byte(mut pr, ' ')
+            }
+            if accessibility is .Some(acc) { pr_str(mut pr, acc.as_str()); pr_byte(mut pr, ' ') }
+            if is_static { pr_str(mut pr, "static ") }
+            if is_abstract { pr_str(mut pr, "abstract ") }
+            if is_override { pr_str(mut pr, "override ") }
+            if func.is_async { pr_str(mut pr, "async ") }
+            if func.is_generator { pr_byte(mut pr, '*') }
+            match method_kind {
+                .Get => pr_str(mut pr, "get "),
+                .Set => pr_str(mut pr, "set "),
+                _ => {},
+            }
+            pr_prop_key(mut pr, arena, key)
+            if is_optional { pr_byte(mut pr, '?') }
+            pr_opt_type_params(mut pr, arena, func.type_params)
+            pr_params(mut pr, arena, func.params)
+            if func.return_type is .Some(rt) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, rt)
+            }
+            if func.body is .Some(bs) {
+                pr_sp(mut pr)
+                pr_stmt(mut pr, arena, bs)
+            } else {
+                pr_byte(mut pr, ';')
+            }
+        },
+        .Property { key, value, type_ann, is_static, is_readonly, is_abstract, is_override, is_declare, is_optional, is_definite, is_accessor, accessibility, decorators } => {
+            for d in decorators {
+                pr_byte(mut pr, '@')
+                pr_expr(mut pr, arena, d)
+                pr_byte(mut pr, ' ')
+            }
+            if is_declare { pr_str(mut pr, "declare ") }
+            if accessibility is .Some(acc) { pr_str(mut pr, acc.as_str()); pr_byte(mut pr, ' ') }
+            if is_static { pr_str(mut pr, "static ") }
+            if is_abstract { pr_str(mut pr, "abstract ") }
+            if is_override { pr_str(mut pr, "override ") }
+            if is_readonly { pr_str(mut pr, "readonly ") }
+            if is_accessor { pr_str(mut pr, "accessor ") }
+            pr_prop_key(mut pr, arena, key)
+            if is_optional { pr_byte(mut pr, '?') }
+            if is_definite { pr_byte(mut pr, '!') }
+            if type_ann is .Some(ta) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, ta)
+            }
+            if value is .Some(v) {
+                pr_sp(mut pr)
+                pr_byte(mut pr, '=')
+                pr_sp(mut pr)
+                pr_expr(mut pr, arena, v)
+            }
+            pr_byte(mut pr, ';')
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+priv fn pr_expr(mut pr: Printer, arena: AstArena, eid: ExprId) {
+    let expr = arena.exprs[eid.id]
+    match expr.kind {
+        .Ident(name) => pr_str(mut pr, name),
+        .This => pr_str(mut pr, "this"),
+        .Super => pr_str(mut pr, "super"),
+        .NullLit => pr_str(mut pr, "null"),
+        .BoolLit(b) => pr_str(mut pr, if b { "true" } else { "false" }),
+        .NumLit { raw, .. } => pr_str(mut pr, raw),
+        .BigIntLit(raw) => pr_str(mut pr, raw),
+        .StrLit { raw, .. } => pr_str(mut pr, raw),
+        .RegExpLit { pattern, flags } => {
+            pr_byte(mut pr, '/')
+            pr_str(mut pr, pattern)
+            pr_byte(mut pr, '/')
+            pr_str(mut pr, flags)
+        },
+        .TemplateLit { quasis, expressions } => {
+            pr_byte(mut pr, '`')
+            let i: u64 = 0
+            for q in quasis {
+                pr_str(mut pr, q.raw)
+                if i < expressions.len() {
+                    pr_str(mut pr, "$${")
+                    pr_expr(mut pr, arena, expressions[i])
+                    pr_byte(mut pr, '}')
+                }
+                i += 1
+            }
+            pr_byte(mut pr, '`')
+        },
+        .TaggedTemplate { tag, type_args, quasi } => {
+            pr_expr(mut pr, arena, tag)
+            pr_opt_type_args(mut pr, arena, type_args)
+            pr_expr(mut pr, arena, quasi)
+        },
+        .ArrayLit(elems) => {
+            pr_byte(mut pr, '[')
+            let i: u64 = 0
+            for el in elems {
+                if i > 0 { pr_sep(mut pr) }
+                match el {
+                    .None => {
+                        // Trailing hole needs explicit comma to preserve array length
+                        if i + 1 == elems.len() { pr_byte(mut pr, ',') }
+                    },
+                    .Some(.Expr(ex)) => pr_expr(mut pr, arena, ex),
+                    .Some(.Spread(ex)) => { pr_str(mut pr, "..."); pr_expr(mut pr, arena, ex) },
+                }
+                i += 1
+            }
+            pr_byte(mut pr, ']')
+        },
+        .ObjectLit(props) => {
+            pr_byte(mut pr, '{')
+            let i: u64 = 0
+            for pid in props {
+                if i > 0 { pr_sep(mut pr) }
+                let prop = arena.obj_props[pid.id]
+                match prop.kind {
+                    .Spread(ex) => { pr_str(mut pr, "..."); pr_expr(mut pr, arena, ex) },
+                    .Property { key, value, shorthand, method, method_kind } => {
+                        if shorthand {
+                            pr_expr(mut pr, arena, value)
+                        } else if method || method_kind is .Get | .Set {
+                            if arena.exprs[value.id].kind is .FuncExpr(f) {
+                                if f.is_async { pr_str(mut pr, "async ") }
+                                if f.is_generator { pr_byte(mut pr, '*') }
+                                match method_kind {
+                                    .Get => pr_str(mut pr, "get "),
+                                    .Set => pr_str(mut pr, "set "),
+                                    _ => {},
+                                }
+                                pr_prop_key(mut pr, arena, key)
+                                pr_opt_type_params(mut pr, arena, f.type_params)
+                                pr_params(mut pr, arena, f.params)
+                                if f.return_type is .Some(rt) {
+                                    pr_byte(mut pr, ':')
+                                    pr_sp(mut pr)
+                                    pr_type(mut pr, arena, rt)
+                                }
+                                if f.body is .Some(bs) {
+                                    pr_sp(mut pr)
+                                    pr_stmt(mut pr, arena, bs)
+                                }
+                            } else {
+                                pr_prop_key(mut pr, arena, key)
+                                pr_byte(mut pr, ':')
+                                pr_sp(mut pr)
+                                pr_expr(mut pr, arena, value)
+                            }
+                        } else {
+                            pr_prop_key(mut pr, arena, key)
+                            pr_byte(mut pr, ':')
+                            pr_sp(mut pr)
+                            pr_expr(mut pr, arena, value)
+                        }
+                    },
+                }
+                i += 1
+            }
+            pr_byte(mut pr, '}')
+        },
+        .FuncExpr(f) => pr_func(mut pr, arena, f, false),
+        .ArrowFunc { type_params, params, return_type, body, is_async } => {
+            if is_async { pr_str(mut pr, "async ") }
+            pr_opt_type_params(mut pr, arena, type_params)
+            pr_params(mut pr, arena, params)
+            if return_type is .Some(rt) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, rt)
+            }
+            pr_sp(mut pr)
+            pr_str(mut pr, "=>")
+            pr_sp(mut pr)
+            match body {
+                .Expr(ex) => pr_expr(mut pr, arena, ex),
+                .Block(bs) => pr_stmt(mut pr, arena, bs),
+            }
+        },
+        .ClassExpr(c) => pr_class(mut pr, arena, c),
+        .Paren(inner) => {
+            pr_byte(mut pr, '(')
+            pr_expr(mut pr, arena, inner)
+            pr_byte(mut pr, ')')
+        },
+        .Sequence(items) => {
+            let i: u64 = 0
+            for it in items {
+                if i > 0 { pr_sep(mut pr) }
+                pr_expr(mut pr, arena, it)
+                i += 1
+            }
+        },
+        .Unary { op, arg } => {
+            match op {
+                .Plus => pr_safe_space_before_sign(mut pr, '+'),
+                .Minus => pr_safe_space_before_sign(mut pr, '-'),
+                _ => {},
+            }
+            pr_str(mut pr, op.as_str())
+            if op is .Typeof | .Void | .Delete {
+                pr_byte(mut pr, ' ')
+            }
+            pr_expr(mut pr, arena, arg)
+        },
+        .Update { op, arg, prefix } => {
+            if prefix {
+                let ch: u8 = if op is .Increment { '+' } else { '-' }
+                pr_safe_space_before_sign(mut pr, ch)
+                pr_str(mut pr, op.as_str())
+                pr_expr(mut pr, arena, arg)
+            } else {
+                pr_expr(mut pr, arena, arg)
+                pr_str(mut pr, op.as_str())
+            }
+        },
+        .Binary { op, left, right } => {
+            pr_expr(mut pr, arena, left)
+            if op is .In | .Instanceof {
+                pr_byte(mut pr, ' ')
+                pr_str(mut pr, op.as_str())
+                pr_byte(mut pr, ' ')
+            } else {
+                pr_sp(mut pr)
+                pr_str(mut pr, op.as_str())
+                pr_sp(mut pr)
+            }
+            pr_expr(mut pr, arena, right)
+        },
+        .Logical { op, left, right } => {
+            pr_expr(mut pr, arena, left)
+            pr_sp(mut pr)
+            pr_str(mut pr, op.as_str())
+            pr_sp(mut pr)
+            pr_expr(mut pr, arena, right)
+        },
+        .Assign { op, left, right } => {
+            pr_pat(mut pr, arena, left)
+            pr_sp(mut pr)
+            pr_str(mut pr, op.as_str())
+            pr_sp(mut pr)
+            pr_expr(mut pr, arena, right)
+        },
+        .Conditional { cond, consequent, alternate } => {
+            pr_expr(mut pr, arena, cond)
+            pr_sp(mut pr)
+            pr_byte(mut pr, '?')
+            pr_sp(mut pr)
+            pr_expr(mut pr, arena, consequent)
+            pr_sp(mut pr)
+            pr_byte(mut pr, ':')
+            pr_sp(mut pr)
+            pr_expr(mut pr, arena, alternate)
+        },
+        .Member { object, property, optional } => {
+            pr_expr(mut pr, arena, object)
+            match property {
+                .Ident(id) => {
+                    pr_str(mut pr, if optional { "?." } else { "." })
+                    pr_str(mut pr, id.name)
+                },
+                .Private(id) => {
+                    pr_str(mut pr, if optional { "?.#" } else { ".#" })
+                    pr_str(mut pr, id.name)
+                },
+                .Computed(idx) => {
+                    if optional { pr_str(mut pr, "?.") }
+                    pr_byte(mut pr, '[')
+                    pr_expr(mut pr, arena, idx)
+                    pr_byte(mut pr, ']')
+                },
+            }
+        },
+        .Call { callee, type_args, args, optional } => {
+            pr_expr(mut pr, arena, callee)
+            if optional { pr_str(mut pr, "?.") }
+            pr_opt_type_args(mut pr, arena, type_args)
+            pr_call_args(mut pr, arena, args)
+        },
+        .New { callee, type_args, args } => {
+            pr_str(mut pr, "new ")
+            pr_expr(mut pr, arena, callee)
+            pr_opt_type_args(mut pr, arena, type_args)
+            pr_call_args(mut pr, arena, args)
+        },
+        .Chain(inner) => pr_expr(mut pr, arena, inner),
+        .Await(arg) => { pr_str(mut pr, "await "); pr_expr(mut pr, arena, arg) },
+        .Yield { arg, delegate } => {
+            pr_str(mut pr, if delegate { "yield*" } else { "yield" })
+            if arg is .Some(a) {
+                pr_byte(mut pr, ' ')
+                pr_expr(mut pr, arena, a)
+            }
+        },
+        .MetaProp { meta, property } => {
+            pr_str(mut pr, meta)
+            pr_byte(mut pr, '.')
+            pr_str(mut pr, property)
+        },
+        .ImportExpr { source, options } => {
+            pr_str(mut pr, "import(")
+            pr_expr(mut pr, arena, source)
+            if options is .Some(o) {
+                pr_sep(mut pr)
+                pr_expr(mut pr, arena, o)
+            }
+            pr_byte(mut pr, ')')
+        },
+        .TsAs { expr, type_ann } => {
+            pr_expr(mut pr, arena, expr)
+            pr_str(mut pr, " as ")
+            pr_type(mut pr, arena, type_ann)
+        },
+        .TsSatisfies { expr, type_ann } => {
+            pr_expr(mut pr, arena, expr)
+            pr_str(mut pr, " satisfies ")
+            pr_type(mut pr, arena, type_ann)
+        },
+        .TsNonNull(inner) => {
+            pr_expr(mut pr, arena, inner)
+            pr_byte(mut pr, '!')
+        },
+        .TsTypeAssertion { type_ann, expr } => {
+            pr_byte(mut pr, '<')
+            pr_type(mut pr, arena, type_ann)
+            pr_byte(mut pr, '>')
+            pr_expr(mut pr, arena, expr)
+        },
+        .TsInstantiation { expr, type_args } => {
+            pr_expr(mut pr, arena, expr)
+            pr_opt_type_args(mut pr, arena, .Some(type_args.clone()))
+        },
+        .JsxElement { opening, children, closing } => {
+            pr_byte(mut pr, '<')
+            pr_str(mut pr, opening.name.to_name_str())
+            pr_opt_type_args(mut pr, arena, opening.type_args)
+            for aid in opening.attrs {
+                pr_byte(mut pr, ' ')
+                let attr = arena.jsx_attrs[aid.id]
+                match attr.kind {
+                    .Spread(ex) => {
+                        pr_str(mut pr, "{...")
+                        pr_expr(mut pr, arena, ex)
+                        pr_byte(mut pr, '}')
+                    },
+                    .Attr { name, value } => {
+                        pr_str(mut pr, name.to_name_str())
+                        if value is .Some(v) {
+                            pr_byte(mut pr, '=')
+                            match v {
+                                .Str { raw, .. } => pr_str(mut pr, raw),
+                                .Expr { expression, .. } => {
+                                    pr_byte(mut pr, '{')
+                                    pr_expr(mut pr, arena, expression)
+                                    pr_byte(mut pr, '}')
+                                },
+                                .Element(el) => pr_expr(mut pr, arena, el),
+                            }
+                        }
+                    },
+                }
+            }
+            if opening.self_closing {
+                pr_str(mut pr, " />")
+                return
+            }
+            pr_byte(mut pr, '>')
+            pr_jsx_children(mut pr, arena, children)
+            pr_str(mut pr, "</")
+            if closing is .Some(cn) {
+                pr_str(mut pr, cn.to_name_str())
+            } else {
+                pr_str(mut pr, opening.name.to_name_str())
+            }
+            pr_byte(mut pr, '>')
+        },
+        .JsxFragment { children } => {
+            pr_str(mut pr, "<>")
+            pr_jsx_children(mut pr, arena, children)
+            pr_str(mut pr, "</>")
+        },
+        .Error => pr_str(mut pr, "/*error*/"),
+    }
+}
+
+priv fn pr_call_args(mut pr: Printer, arena: AstArena, args: Vec<CallArg>) {
+    pr_byte(mut pr, '(')
+    let i: u64 = 0
+    for a in args {
+        if i > 0 { pr_sep(mut pr) }
+        match a {
+            .Expr(ex) => pr_expr(mut pr, arena, ex),
+            .Spread(ex) => { pr_str(mut pr, "..."); pr_expr(mut pr, arena, ex) },
+        }
+        i += 1
+    }
+    pr_byte(mut pr, ')')
+}
+
+priv fn pr_jsx_children(mut pr: Printer, arena: AstArena, children: Vec<JsxChildId>) {
+    for cid in children {
+        let ch = arena.jsx_children[cid.id]
+        match ch.kind {
+            .Text { raw, .. } => pr_str(mut pr, raw),
+            .Expr(opt) => {
+                pr_byte(mut pr, '{')
+                if opt is .Some(ex) { pr_expr(mut pr, arena, ex) }
+                pr_byte(mut pr, '}')
+            },
+            .Spread(ex) => {
+                pr_str(mut pr, "{...")
+                pr_expr(mut pr, arena, ex)
+                pr_byte(mut pr, '}')
+            },
+            .Element(ex) => pr_expr(mut pr, arena, ex),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Patterns & TypeScript Types
+// ---------------------------------------------------------------------------
+
+priv fn pr_pat(mut pr: Printer, arena: AstArena, pid: PatId) {
+    let pat = arena.pats[pid.id]
+    match pat.kind {
+        .Ident { name, type_ann, optional } => {
+            pr_str(mut pr, name)
+            if optional { pr_byte(mut pr, '?') }
+            if type_ann is .Some(ta) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, ta)
+            }
+        },
+        .Array { elements, type_ann, optional } => {
+            pr_byte(mut pr, '[')
+            let i: u64 = 0
+            for el in elements {
+                if i > 0 { pr_sep(mut pr) }
+                if el is .Some(ep) { pr_pat(mut pr, arena, ep) }
+                i += 1
+            }
+            pr_byte(mut pr, ']')
+            if optional { pr_byte(mut pr, '?') }
+            if type_ann is .Some(ta) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, ta)
+            }
+        },
+        .Object { props, type_ann, optional } => {
+            pr_byte(mut pr, '{')
+            let i: u64 = 0
+            for prp in props {
+                if i > 0 { pr_sep(mut pr) }
+                match prp {
+                    .KeyValue { key, value, shorthand, .. } => {
+                        if shorthand {
+                            pr_pat(mut pr, arena, value)
+                        } else {
+                            pr_prop_key(mut pr, arena, key)
+                            pr_byte(mut pr, ':')
+                            pr_sp(mut pr)
+                            pr_pat(mut pr, arena, value)
+                        }
+                    },
+                    .Rest { arg, .. } => { pr_str(mut pr, "..."); pr_pat(mut pr, arena, arg) },
+                }
+                i += 1
+            }
+            pr_byte(mut pr, '}')
+            if optional { pr_byte(mut pr, '?') }
+            if type_ann is .Some(ta) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, ta)
+            }
+        },
+        .Rest { arg, type_ann } => {
+            pr_str(mut pr, "...")
+            pr_pat(mut pr, arena, arg)
+            if type_ann is .Some(ta) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, ta)
+            }
+        },
+        .Assign { left, right } => {
+            pr_pat(mut pr, arena, left)
+            pr_sp(mut pr)
+            pr_byte(mut pr, '=')
+            pr_sp(mut pr)
+            pr_expr(mut pr, arena, right)
+        },
+        .Expr(eid) => pr_expr(mut pr, arena, eid),
+        .Error => pr_str(mut pr, "/*error*/"),
+    }
+}
+
+priv fn pr_ts_members_block(mut pr: Printer, arena: AstArena, members: Vec<TsMemberId>) {
+    pr_byte(mut pr, '{')
+    if members.len() > 0 {
+        pr_nl(mut pr)
+        pr.indent += 1
+        let i: u64 = 0
+        for mid in members {
+            if i > 0 { pr_nl(mut pr) }
+            pr_indent(mut pr)
+            pr_ts_member(mut pr, arena, mid)
+            i += 1
+        }
+        pr.indent -= 1
+        pr_nl(mut pr)
+        pr_indent(mut pr)
+    }
+    pr_byte(mut pr, '}')
+}
+
+priv fn pr_ts_member(mut pr: Printer, arena: AstArena, mid: TsMemberId) {
+    let mem = arena.ts_members[mid.id]
+    match mem.kind {
+        .Property { key, type_ann, is_readonly, is_optional } => {
+            if is_readonly { pr_str(mut pr, "readonly ") }
+            pr_prop_key(mut pr, arena, key)
+            if is_optional { pr_byte(mut pr, '?') }
+            if type_ann is .Some(ta) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, ta)
+            }
+            pr_byte(mut pr, ';')
+        },
+        .Method { key, type_params, params, return_type, is_optional, method_kind } => {
+            match method_kind {
+                .Get => pr_str(mut pr, "get "),
+                .Set => pr_str(mut pr, "set "),
+                _ => {},
+            }
+            pr_prop_key(mut pr, arena, key)
+            if is_optional { pr_byte(mut pr, '?') }
+            pr_opt_type_params(mut pr, arena, type_params)
+            pr_params(mut pr, arena, params)
+            if return_type is .Some(rt) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, rt)
+            }
+            pr_byte(mut pr, ';')
+        },
+        .CallSignature { type_params, params, return_type } => {
+            pr_opt_type_params(mut pr, arena, type_params)
+            pr_params(mut pr, arena, params)
+            if return_type is .Some(rt) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, rt)
+            }
+            pr_byte(mut pr, ';')
+        },
+        .ConstructSignature { type_params, params, return_type } => {
+            pr_str(mut pr, "new ")
+            pr_opt_type_params(mut pr, arena, type_params)
+            pr_params(mut pr, arena, params)
+            if return_type is .Some(rt) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, rt)
+            }
+            pr_byte(mut pr, ';')
+        },
+        .IndexSignature { param_name, param_type, value_type, is_readonly } => {
+            if is_readonly { pr_str(mut pr, "readonly ") }
+            pr_byte(mut pr, '[')
+            pr_str(mut pr, param_name.name)
+            pr_byte(mut pr, ':')
+            pr_sp(mut pr)
+            pr_type(mut pr, arena, param_type)
+            pr_str(mut pr, "]:")
+            pr_sp(mut pr)
+            pr_type(mut pr, arena, value_type)
+            pr_byte(mut pr, ';')
+        },
+    }
+}
+
+priv fn pr_type(mut pr: Printer, arena: AstArena, tid: TypeId) {
+    let tt = arena.types[tid.id]
+    match tt.kind {
+        .Any => pr_str(mut pr, "any"),
+        .Unknown => pr_str(mut pr, "unknown"),
+        .Never => pr_str(mut pr, "never"),
+        .Void => pr_str(mut pr, "void"),
+        .Undefined => pr_str(mut pr, "undefined"),
+        .Null => pr_str(mut pr, "null"),
+        .Boolean => pr_str(mut pr, "boolean"),
+        .Number => pr_str(mut pr, "number"),
+        .String => pr_str(mut pr, "string"),
+        .BigInt => pr_str(mut pr, "bigint"),
+        .Symbol => pr_str(mut pr, "symbol"),
+        .Object => pr_str(mut pr, "object"),
+        .Intrinsic => pr_str(mut pr, "intrinsic"),
+        .This => pr_str(mut pr, "this"),
+        .LitStr { raw, .. } => pr_str(mut pr, raw),
+        .LitNum(raw) => pr_str(mut pr, raw),
+        .LitBigInt(raw) => pr_str(mut pr, raw),
+        .LitBool(b) => pr_str(mut pr, if b { "true" } else { "false" }),
+        .TypeRef { name, type_args } => {
+            pr_entity_name(mut pr, name)
+            pr_opt_type_args(mut pr, arena, type_args)
+        },
+        .Array(elem) => {
+            pr_type(mut pr, arena, elem)
+            pr_str(mut pr, "[]")
+        },
+        .Tuple(elems) => {
+            pr_byte(mut pr, '[')
+            let i: u64 = 0
+            for el in elems {
+                if i > 0 { pr_sep(mut pr) }
+                if el.is_rest { pr_str(mut pr, "...") }
+                if el.label is .Some(lbl) {
+                    pr_str(mut pr, lbl.name)
+                    if el.optional { pr_byte(mut pr, '?') }
+                    pr_byte(mut pr, ':')
+                    pr_sp(mut pr)
+                    pr_type(mut pr, arena, el.elem_type)
+                } else {
+                    pr_type(mut pr, arena, el.elem_type)
+                    if el.optional { pr_byte(mut pr, '?') }
+                }
+                i += 1
+            }
+            pr_byte(mut pr, ']')
+        },
+        .Union(types) => {
+            let i: u64 = 0
+            for t in types {
+                if i > 0 { pr_sp(mut pr); pr_byte(mut pr, '|'); pr_sp(mut pr) }
+                pr_type(mut pr, arena, t)
+                i += 1
+            }
+        },
+        .Intersection(types) => {
+            let i: u64 = 0
+            for t in types {
+                if i > 0 { pr_sp(mut pr); pr_byte(mut pr, '&'); pr_sp(mut pr) }
+                pr_type(mut pr, arena, t)
+                i += 1
+            }
+        },
+        .Paren(inner) => {
+            pr_byte(mut pr, '(')
+            pr_type(mut pr, arena, inner)
+            pr_byte(mut pr, ')')
+        },
+        .Func { type_params, params, return_type, is_constructor, is_abstract } => {
+            if is_abstract { pr_str(mut pr, "abstract ") }
+            if is_constructor { pr_str(mut pr, "new ") }
+            pr_opt_type_params(mut pr, arena, type_params)
+            pr_params(mut pr, arena, params)
+            pr_sp(mut pr)
+            pr_str(mut pr, "=>")
+            pr_sp(mut pr)
+            pr_type(mut pr, arena, return_type)
+        },
+        .TypeLit(members) => pr_ts_members_block(mut pr, arena, members),
+        .Conditional { check_type, extends_type, true_type, false_type } => {
+            pr_type(mut pr, arena, check_type)
+            pr_str(mut pr, " extends ")
+            pr_type(mut pr, arena, extends_type)
+            pr_sp(mut pr)
+            pr_byte(mut pr, '?')
+            pr_sp(mut pr)
+            pr_type(mut pr, arena, true_type)
+            pr_sp(mut pr)
+            pr_byte(mut pr, ':')
+            pr_sp(mut pr)
+            pr_type(mut pr, arena, false_type)
+        },
+        .Mapped { key_name, constraint, name_type, value_type, readonly_mod, optional_mod } => {
+            pr_byte(mut pr, '{')
+            pr_sp(mut pr)
+            match readonly_mod {
+                .Present => pr_str(mut pr, "readonly "),
+                .Plus => pr_str(mut pr, "+readonly "),
+                .Minus => pr_str(mut pr, "-readonly "),
+                .Absent => {},
+            }
+            pr_byte(mut pr, '[')
+            pr_str(mut pr, key_name.name)
+            pr_str(mut pr, " in ")
+            pr_type(mut pr, arena, constraint)
+            if name_type is .Some(nt) {
+                pr_str(mut pr, " as ")
+                pr_type(mut pr, arena, nt)
+            }
+            pr_byte(mut pr, ']')
+            match optional_mod {
+                .Present => pr_byte(mut pr, '?'),
+                .Plus => pr_str(mut pr, "+?"),
+                .Minus => pr_str(mut pr, "-?"),
+                .Absent => {},
+            }
+            if value_type is .Some(vt) {
+                pr_byte(mut pr, ':')
+                pr_sp(mut pr)
+                pr_type(mut pr, arena, vt)
+            }
+            pr_sp(mut pr)
+            pr_byte(mut pr, '}')
+        },
+        .IndexedAccess { object_type, index_type } => {
+            pr_type(mut pr, arena, object_type)
+            pr_byte(mut pr, '[')
+            pr_type(mut pr, arena, index_type)
+            pr_byte(mut pr, ']')
+        },
+        .TypeOp { op, target } => {
+            let op_s = match op { .Keyof => "keyof ", .Unique => "unique ", .Readonly => "readonly " }
+            pr_str(mut pr, op_s)
+            pr_type(mut pr, arena, target)
+        },
+        .TypeQuery { expr_name, type_args } => {
+            pr_str(mut pr, "typeof ")
+            pr_entity_name(mut pr, expr_name)
+            pr_opt_type_args(mut pr, arena, type_args)
+        },
+        .Infer { type_param } => {
+            let tp = arena.type_params[type_param.id]
+            pr_str(mut pr, "infer ")
+            pr_str(mut pr, tp.name.name)
+            if tp.constraint is .Some(c) {
+                pr_str(mut pr, " extends ")
+                pr_type(mut pr, arena, c)
+            }
+        },
+        .Predicate { param_name, asserts, type_ann } => {
+            if asserts { pr_str(mut pr, "asserts ") }
+            pr_str(mut pr, param_name)
+            if type_ann is .Some(ta) {
+                pr_str(mut pr, " is ")
+                pr_type(mut pr, arena, ta)
+            }
+        },
+        .TemplateLit { quasis, types } => {
+            pr_byte(mut pr, '`')
+            let i: u64 = 0
+            for q in quasis {
+                pr_str(mut pr, q.raw)
+                if i < types.len() {
+                    pr_str(mut pr, "$${")
+                    pr_type(mut pr, arena, types[i])
+                    pr_byte(mut pr, '}')
+                }
+                i += 1
+            }
+            pr_byte(mut pr, '`')
+        },
+        .ImportType { arg, qualifier, type_args } => {
+            pr_str(mut pr, "import(")
+            std.json.push_str_with(mut pr.out, arg, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+            pr_byte(mut pr, ')')
+            if qualifier is .Some(q) {
+                pr_byte(mut pr, '.')
+                pr_entity_name(mut pr, q)
+            }
+            pr_opt_type_args(mut pr, arena, type_args)
+        },
+        .Error => pr_str(mut pr, "any"),
+    }
+}

@@ -1,0 +1,1103 @@
+/// TypeScript type expression parser, generic type parameters/arguments,
+/// interfaces, type aliases, enums, namespaces/modules, and heritage clauses.
+namespace oxc_parser
+
+// ---------------------------------------------------------------------------
+// Type Annotations, Type Parameters & Type Arguments
+// ---------------------------------------------------------------------------
+
+/// Parse `: Type` annotation (assumes `:` is current token).
+priv fn parse_ts_type_annotation(mut p: Parser) -> TypeId {
+    let _ = p_expect(mut p, .Colon)
+    parse_ts_type(mut p)
+}
+
+/// Parse `: ReturnType` (supports type predicates `x is T`, `asserts x is T`).
+priv fn parse_ts_return_type_annotation(mut p: Parser) -> TypeId {
+    let _ = p_expect(mut p, .Colon)
+    parse_ts_return_type(mut p)
+}
+
+/// Parse a return type, checking for `asserts ...` and `x is T` predicates first.
+priv fn parse_ts_return_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    // `asserts x` / `asserts x is T` / `asserts this is T`
+    if p_at(p, .Asserts) {
+        let next = p_peek_token(mut p)
+        if !next.has_newline_before && (next.kind is .This || next.kind.is_identifier()) {
+            p_advance(mut p) // `asserts`
+            let param_name = p_cur_text(p)
+            p_advance(mut p)
+            let type_ann: Option<TypeId> = if p_at(p, .Is) && !p.tok.has_newline_before {
+                p_advance(mut p)
+                .Some(parse_ts_type(mut p))
+            } else {
+                .None
+            }
+            let sp = p_end_span(p, start)
+            return p.arena.alloc_type(
+                .Predicate { param_name: move param_name, asserts: true, type_ann },
+                sp,
+            )
+        }
+    }
+    // `x is T` / `this is T`
+    if p_at(p, .This) || p.tok.kind.is_identifier() {
+        let next = p_peek_token(mut p)
+        if next.kind is .Is && !next.has_newline_before {
+            let param_name = p_cur_text(p)
+            p_advance(mut p)
+            p_advance(mut p) // `is`
+            let target = parse_ts_type(mut p)
+            let sp = p_end_span(p, start)
+            return p.arena.alloc_type(
+                .Predicate { param_name: move param_name, asserts: false, type_ann: .Some(target) },
+                sp,
+            )
+        }
+    }
+    parse_ts_type(mut p)
+}
+
+/// Parse `<const in out T extends U = V, ...>` type parameter declaration list.
+priv fn parse_ts_type_params(mut p: Parser) -> Vec<TypeParamId> {
+    let open = p.tok.span
+    p_re_lex_left_angle(mut p)
+    let _ = p_expect(mut p, .LAngle)
+    let params: Vec<TypeParamId> = []
+    while !p_at(p, .Eof) {
+        p_re_lex_right_angle(mut p)
+        if p_at(p, .RAngle) {
+            break
+        }
+        let tp_start = p_start(p)
+        let is_const = false
+        let is_in = false
+        let is_out = false
+        // Optional variance / const modifiers in any valid order (`const`, `in`, `out`)
+        while true {
+            if p_at(p, .Const) && !is_const {
+                let next_k = p_peek_kind(mut p)
+                if next_k.is_identifier() || next_k is .In | .Out {
+                    is_const = true
+                    p_advance(mut p)
+                    continue
+                }
+            }
+            if p_at(p, .In) && !is_in {
+                let next_k = p_peek_kind(mut p)
+                if next_k.is_identifier() || next_k is .Out | .Const {
+                    is_in = true
+                    p_advance(mut p)
+                    continue
+                }
+            }
+            if p_at(p, .Out) && !is_out {
+                let next_k = p_peek_kind(mut p)
+                if next_k.is_identifier() || next_k is .Const {
+                    is_out = true
+                    p_advance(mut p)
+                    continue
+                }
+            }
+            break
+        }
+        let name = p_parse_binding_ident(mut p)
+        let constraint: Option<TypeId> = if p_eat(mut p, .Extends) {
+            .Some(parse_ts_type(mut p))
+        } else {
+            .None
+        }
+        let default_type: Option<TypeId> = if p_eat(mut p, .Eq) {
+            .Some(parse_ts_type(mut p))
+        } else {
+            .None
+        }
+        let tp_sp = p_end_span(p, tp_start)
+        params.push(p.arena.alloc_type_param(TypeParam {
+            name: move name,
+            constraint,
+            default_type,
+            is_const,
+            is_in,
+            is_out,
+            span: tp_sp,
+        }))
+        p_re_lex_right_angle(mut p)
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    p_re_lex_right_angle(mut p)
+    let _ = p_expect_closing(mut p, .RAngle, open)
+    params
+}
+
+/// Parse `<Type, Type, ...>` type argument list.
+priv fn parse_ts_type_arguments(mut p: Parser) -> Vec<TypeId> {
+    let open = p.tok.span
+    p_re_lex_left_angle(mut p)
+    let _ = p_expect(mut p, .LAngle)
+    let args: Vec<TypeId> = []
+    while !p_at(p, .Eof) {
+        p_re_lex_right_angle(mut p)
+        if p_at(p, .RAngle) {
+            break
+        }
+        let saved_dis = p.ctx.disallow_conditional_type
+        p.ctx.disallow_conditional_type = false
+        let t = parse_ts_type(mut p)
+        p.ctx.disallow_conditional_type = saved_dis
+        args.push(t)
+        p_re_lex_right_angle(mut p)
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    p_re_lex_right_angle(mut p)
+    let _ = p_expect_closing(mut p, .RAngle, open)
+    args
+}
+
+/// Parse qualified entity name `Foo` or `A.B.C`.
+priv fn parse_ts_entity_name(mut p: Parser) -> TsEntityName {
+    let start = p_start(p)
+    let first = p_parse_ident_name(mut p)
+    let parts: Vec<Ident> = [move first]
+    while p_eat(mut p, .Dot) {
+        parts.push(p_parse_ident_name(mut p))
+    }
+    TsEntityName { parts: move parts, span: p_end_span(p, start) }
+}
+
+// ---------------------------------------------------------------------------
+// Type Expression Hierarchy
+// ---------------------------------------------------------------------------
+
+/// Entry point for parsing any TypeScript type expression.
+priv fn parse_ts_type(mut p: Parser) -> TypeId {
+    if !p_enter_depth(mut p) {
+        return p.arena.alloc_type(.Error, p.tok.span)
+    }
+    let res = parse_ts_conditional_or_func_type(mut p)
+    p_leave_depth(mut p)
+    res
+}
+
+priv fn parse_ts_conditional_or_func_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+
+    // Constructor type: `abstract? new <T>?(...) => R`
+    if p_at(p, .Abstract) && p_peek_kind(mut p) is .New {
+        p_advance(mut p)
+        return parse_ts_constructor_type(mut p, start, true)
+    }
+    if p_at(p, .New) {
+        return parse_ts_constructor_type(mut p, start, false)
+    }
+
+    // Generic function type: `<T>(...) => R`
+    p_re_lex_left_angle(mut p)
+    if p_at(p, .LAngle) {
+        return parse_ts_function_type(mut p, start, true)
+    }
+
+    // Non-generic function type vs parenthesized type starting with `(`
+    if p_at(p, .LParen) {
+        let cp = p_checkpoint(p)
+        let fn_opt = try_parse_ts_function_type(mut p, start)
+        if fn_opt is .Some(tid) {
+            return tid
+        }
+        p_rewind(mut p, cp)
+    }
+
+    // Conditional type: `Check extends Extends ? True : False`
+    let check = parse_ts_union_type(mut p)
+    if !p.ctx.disallow_conditional_type && p_at(p, .Extends) && !p.tok.has_newline_before {
+        p_advance(mut p)
+        let saved_dis = p.ctx.disallow_conditional_type
+        p.ctx.disallow_conditional_type = true
+        let ext = parse_ts_type(mut p)
+        p.ctx.disallow_conditional_type = saved_dis
+        let _ = p_expect(mut p, .Question)
+        let true_t = parse_ts_type(mut p)
+        let _ = p_expect(mut p, .Colon)
+        let false_t = parse_ts_type(mut p)
+        let sp = p_end_span(p, start)
+        return p.arena.alloc_type(
+            .Conditional {
+                check_type: check,
+                extends_type: ext,
+                true_type: true_t,
+                false_type: false_t,
+            },
+            sp,
+        )
+    }
+    check
+}
+
+priv fn parse_ts_constructor_type(mut p: Parser, start: u64, is_abstract: bool) -> TypeId {
+    let _ = p_expect(mut p, .New)
+    p_re_lex_left_angle(mut p)
+    let type_params: Option<Vec<TypeParamId>> = if p_at(p, .LAngle) {
+        .Some(parse_ts_type_params(mut p))
+    } else {
+        .None
+    }
+    let params = parse_formal_params(mut p, false)
+    let _ = p_expect(mut p, .Arrow)
+    let ret = parse_ts_return_type(mut p)
+    let sp = p_end_span(p, start)
+    p.arena.alloc_type(
+        .Func {
+            type_params: move type_params,
+            params: move params,
+            return_type: ret,
+            is_constructor: true,
+            is_abstract,
+        },
+        sp,
+    )
+}
+
+priv fn parse_ts_function_type(mut p: Parser, start: u64, has_generics: bool) -> TypeId {
+    let type_params: Option<Vec<TypeParamId>> = if has_generics {
+        .Some(parse_ts_type_params(mut p))
+    } else {
+        .None
+    }
+    let params = parse_formal_params(mut p, false)
+    let _ = p_expect(mut p, .Arrow)
+    let ret = parse_ts_return_type(mut p)
+    let sp = p_end_span(p, start)
+    p.arena.alloc_type(
+        .Func {
+            type_params: move type_params,
+            params: move params,
+            return_type: ret,
+            is_constructor: false,
+            is_abstract: false,
+        },
+        sp,
+    )
+}
+
+priv fn try_parse_ts_function_type(mut p: Parser, start: u64) -> Option<TypeId> {
+    let err_before = p.errors.len()
+    let params = parse_formal_params(mut p, false)
+    if p.errors.len() != err_before || !p_at(p, .Arrow) {
+        return .None
+    }
+    p_advance(mut p) // `=>`
+    let ret = parse_ts_return_type(mut p)
+    let sp = p_end_span(p, start)
+    .Some(p.arena.alloc_type(
+        .Func {
+            type_params: .None,
+            params: move params,
+            return_type: ret,
+            is_constructor: false,
+            is_abstract: false,
+        },
+        sp,
+    ))
+}
+
+priv fn parse_ts_union_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    let leading_pipe = p_eat(mut p, .Pipe)
+    let first = parse_ts_intersection_type(mut p)
+    if !p_at(p, .Pipe) && !leading_pipe {
+        return first
+    }
+    let members: Vec<TypeId> = [first]
+    while p_eat(mut p, .Pipe) {
+        members.push(parse_ts_intersection_type(mut p))
+    }
+    if members.len() == 1 {
+        return first
+    }
+    let sp = p_end_span(p, start)
+    p.arena.alloc_type(.Union(move members), sp)
+}
+
+priv fn parse_ts_intersection_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    let leading_amp = p_eat(mut p, .Amp)
+    let first = parse_ts_prefix_type(mut p)
+    if !p_at(p, .Amp) && !leading_amp {
+        return first
+    }
+    let members: Vec<TypeId> = [first]
+    while p_eat(mut p, .Amp) {
+        members.push(parse_ts_prefix_type(mut p))
+    }
+    if members.len() == 1 {
+        return first
+    }
+    let sp = p_end_span(p, start)
+    p.arena.alloc_type(.Intersection(move members), sp)
+}
+
+priv fn parse_ts_prefix_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    if p_eat(mut p, .Keyof) {
+        let target = parse_ts_prefix_type(mut p)
+        return p.arena.alloc_type(.TypeOp { op: .Keyof, target }, p_end_span(p, start))
+    }
+    if p_eat(mut p, .Unique) {
+        let target = parse_ts_prefix_type(mut p)
+        return p.arena.alloc_type(.TypeOp { op: .Unique, target }, p_end_span(p, start))
+    }
+    if p_eat(mut p, .Readonly) {
+        let target = parse_ts_prefix_type(mut p)
+        return p.arena.alloc_type(.TypeOp { op: .Readonly, target }, p_end_span(p, start))
+    }
+    if p_eat(mut p, .Infer) {
+        let tp_start = p_start(p)
+        let name = p_parse_binding_ident(mut p)
+        let constraint: Option<TypeId> = if p_at(p, .Extends) {
+            let cp = p_checkpoint(p)
+            p_advance(mut p)
+            let saved_dis = p.ctx.disallow_conditional_type
+            p.ctx.disallow_conditional_type = true
+            let ctype = parse_ts_type(mut p)
+            p.ctx.disallow_conditional_type = saved_dis
+            // If `?` follows and outer conditional types are allowed, we parsed `infer U extends C ? ...`
+            // cleanly because `disallow_conditional_type` stopped before `?`!
+            if p.errors.len() == cp.errors_len {
+                .Some(ctype)
+            } else {
+                p_rewind(mut p, cp)
+                .None
+            }
+        } else {
+            .None
+        }
+        let tp_sp = p_end_span(p, tp_start)
+        let tpid = p.arena.alloc_type_param(TypeParam {
+            name: move name,
+            constraint,
+            default_type: .None,
+            is_const: false,
+            is_in: false,
+            is_out: false,
+            span: tp_sp,
+        })
+        return p.arena.alloc_type(.Infer { type_param: tpid }, p_end_span(p, start))
+    }
+    parse_ts_postfix_type(mut p)
+}
+
+priv fn parse_ts_postfix_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    let cur = parse_ts_primary_type(mut p)
+    while p_at(p, .LBrack) && !p.tok.has_newline_before {
+        let open = p.tok.span
+        p_advance(mut p) // `[`
+        if p_eat(mut p, .RBrack) {
+            cur = p.arena.alloc_type(.Array(cur), p_end_span(p, start))
+        } else {
+            let saved_dis = p.ctx.disallow_conditional_type
+            p.ctx.disallow_conditional_type = false
+            let idx = parse_ts_type(mut p)
+            p.ctx.disallow_conditional_type = saved_dis
+            let _ = p_expect_closing(mut p, .RBrack, open)
+            cur = p.arena.alloc_type(
+                .IndexedAccess { object_type: cur, index_type: idx },
+                p_end_span(p, start),
+            )
+        }
+    }
+    cur
+}
+
+priv fn parse_ts_primary_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    let sp = p.tok.span
+    match p.tok.kind {
+        .Any => { p_advance(mut p); p.arena.alloc_type(.Any, sp) },
+        .Unknown => { p_advance(mut p); p.arena.alloc_type(.Unknown, sp) },
+        .Never => { p_advance(mut p); p.arena.alloc_type(.Never, sp) },
+        .Void => { p_advance(mut p); p.arena.alloc_type(.Void, sp) },
+        .UndefinedKw => { p_advance(mut p); p.arena.alloc_type(.Undefined, sp) },
+        .Null => { p_advance(mut p); p.arena.alloc_type(.Null, sp) },
+        .BooleanKw => { p_advance(mut p); p.arena.alloc_type(.Boolean, sp) },
+        .NumberKw => { p_advance(mut p); p.arena.alloc_type(.Number, sp) },
+        .StringKw => { p_advance(mut p); p.arena.alloc_type(.String, sp) },
+        .BigIntKw => { p_advance(mut p); p.arena.alloc_type(.BigInt, sp) },
+        .SymbolKw => { p_advance(mut p); p.arena.alloc_type(.Symbol, sp) },
+        .ObjectKw => { p_advance(mut p); p.arena.alloc_type(.Object, sp) },
+        .Intrinsic => { p_advance(mut p); p.arena.alloc_type(.Intrinsic, sp) },
+        .This => { p_advance(mut p); p.arena.alloc_type(.This, sp) },
+        .True => { p_advance(mut p); p.arena.alloc_type(.LitBool(true), sp) },
+        .False => { p_advance(mut p); p.arena.alloc_type(.LitBool(false), sp) },
+        .Str => {
+            let val = p.cur_str.clone()
+            let raw = p.cur_extra.clone()
+            p_advance(mut p)
+            p.arena.alloc_type(.LitStr { value: move val, raw: move raw }, sp)
+        },
+        .Number => {
+            let raw = p.cur_str.clone()
+            p_advance(mut p)
+            p.arena.alloc_type(.LitNum(move raw), sp)
+        },
+        .BigInt => {
+            let raw = p.cur_str.clone()
+            p_advance(mut p)
+            p.arena.alloc_type(.LitBigInt(move raw), sp)
+        },
+        .Minus => {
+            p_advance(mut p)
+            if p_at(p, .Number) {
+                let raw = "-${p.cur_str}"
+                p_advance(mut p)
+                p.arena.alloc_type(.LitNum(move raw), p_end_span(p, start))
+            } else if p_at(p, .BigInt) {
+                let raw = "-${p.cur_str}"
+                p_advance(mut p)
+                p.arena.alloc_type(.LitBigInt(move raw), p_end_span(p, start))
+            } else {
+                p_error(mut p, "expected numeric literal after '-' in type", p.tok.span)
+                p.arena.alloc_type(.Error, p_end_span(p, start))
+            }
+        },
+        .NoSubstitutionTemplate => {
+            let raw = p.cur_extra.clone()
+            let cooked: Option<str> = if p.cur_cooked_ok { .Some(p.cur_str.clone()) } else { .None }
+            p_advance(mut p)
+            let quasis: Vec<TemplateElem> = [TemplateElem { raw: move raw, cooked: move cooked, tail: true, span: sp }]
+            p.arena.alloc_type(.TemplateLit { quasis: move quasis, types: [] }, sp)
+        },
+        .TemplateHead => parse_ts_template_lit_type(mut p),
+        .LParen => {
+            p_advance(mut p)
+            let saved_dis = p.ctx.disallow_conditional_type
+            p.ctx.disallow_conditional_type = false
+            let inner = parse_ts_type(mut p)
+            p.ctx.disallow_conditional_type = saved_dis
+            let _ = p_expect_closing(mut p, .RParen, sp)
+            p.arena.alloc_type(.Paren(inner), p_end_span(p, start))
+        },
+        .LBrack => parse_ts_tuple_type(mut p),
+        .LBrace => parse_ts_object_or_mapped_type(mut p),
+        .Const => {
+            // TypeScript `as const` / `<const>expr` const assertion type reference
+            p_advance(mut p)
+            let name = TsEntityName { parts: [Ident { name: "const", span: sp }], span: sp }
+            p.arena.alloc_type(.TypeRef { name: move name, type_args: .None }, sp)
+        },
+        .Typeof => parse_ts_type_query(mut p),
+        .Import => parse_ts_import_type(mut p),
+        _ => {
+            if p.tok.kind.is_identifier() || p_at(p, .Default) {
+                let name = parse_ts_entity_name(mut p)
+                let type_args: Option<Vec<TypeId>> = if (p_at(p, .LAngle) || p_at(p, .ShiftLeft)) && !p.tok.has_newline_before {
+                    .Some(parse_ts_type_arguments(mut p))
+                } else {
+                    .None
+                }
+                p.arena.alloc_type(.TypeRef { name: move name, type_args: move type_args }, p_end_span(p, start))
+            } else {
+                let got = p.tok.kind.label()
+                p_error(mut p, "expected TypeScript type, found '$got'", sp)
+                p.arena.alloc_type(.Error, sp)
+            }
+        },
+    }
+}
+
+priv fn parse_ts_template_lit_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    let quasis: Vec<TemplateElem> = []
+    let types: Vec<TypeId> = []
+    let raw0 = p.cur_extra.clone()
+    let cooked0: Option<str> = if p.cur_cooked_ok { .Some(p.cur_str.clone()) } else { .None }
+    let sp0 = p.tok.span
+    p_advance(mut p)
+    quasis.push(TemplateElem { raw: move raw0, cooked: move cooked0, tail: false, span: sp0 })
+
+    while !p_at(p, .Eof) {
+        let saved_dis = p.ctx.disallow_conditional_type
+        p.ctx.disallow_conditional_type = false
+        let t = parse_ts_type(mut p)
+        p.ctx.disallow_conditional_type = saved_dis
+        types.push(t)
+        if !p_at(p, .RBrace) {
+            p_error(mut p, "expected '}' in template literal type", p.tok.span)
+            break
+        }
+        p_re_lex_template_tail(mut p)
+        let is_tail = p_at(p, .TemplateTail)
+        let raw = p.cur_extra.clone()
+        let cooked: Option<str> = if p.cur_cooked_ok { .Some(p.cur_str.clone()) } else { .None }
+        let qsp = p.tok.span
+        p_advance(mut p)
+        quasis.push(TemplateElem { raw: move raw, cooked: move cooked, tail: is_tail, span: qsp })
+        if is_tail {
+            break
+        }
+    }
+    p.arena.alloc_type(.TemplateLit { quasis: move quasis, types: move types }, p_end_span(p, start))
+}
+
+priv fn parse_ts_tuple_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    let open = p.tok.span
+    p_advance(mut p) // `[`
+    let elems: Vec<TsTupleElem> = []
+    while !p_at(p, .RBrack) && !p_at(p, .Eof) {
+        let estart = p_start(p)
+        let is_rest = p_eat(mut p, .Dot3)
+        let label: Option<Ident> = .None
+        let optional = false
+
+        // Check named tuple element: `ident:` or `ident?:`
+        if p.tok.kind.is_identifier_name() {
+            let cp = p_checkpoint(p)
+            let id = p_parse_ident_name(mut p)
+            let q = p_eat(mut p, .Question)
+            if p_eat(mut p, .Colon) {
+                label = .Some(move id)
+                optional = q
+            } else {
+                p_rewind(mut p, cp)
+            }
+        }
+
+        let saved_dis = p.ctx.disallow_conditional_type
+        p.ctx.disallow_conditional_type = false
+        let etype = parse_ts_type(mut p)
+        p.ctx.disallow_conditional_type = saved_dis
+        if label is .None && !is_rest && p_eat(mut p, .Question) {
+            optional = true
+        }
+        elems.push(TsTupleElem {
+            label: move label,
+            optional,
+            is_rest,
+            elem_type: etype,
+            span: p_end_span(p, estart),
+        })
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    let _ = p_expect_closing(mut p, .RBrack, open)
+    p.arena.alloc_type(.Tuple(move elems), p_end_span(p, start))
+}
+
+priv fn parse_ts_type_query(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    p_advance(mut p) // `typeof`
+    if p_at(p, .Import) {
+        return parse_ts_import_type(mut p)
+    }
+    let expr_name = parse_ts_entity_name(mut p)
+    let type_args: Option<Vec<TypeId>> = if (p_at(p, .LAngle) || p_at(p, .ShiftLeft)) && !p.tok.has_newline_before {
+        .Some(parse_ts_type_arguments(mut p))
+    } else {
+        .None
+    }
+    p.arena.alloc_type(
+        .TypeQuery { expr_name: move expr_name, type_args: move type_args },
+        p_end_span(p, start),
+    )
+}
+
+priv fn parse_ts_import_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    p_advance(mut p) // `import`
+    let open = p.tok.span
+    let _ = p_expect(mut p, .LParen)
+    let arg = if p_at(p, .Str) {
+        let s = p.cur_str.clone()
+        p_advance(mut p)
+        s
+    } else {
+        p_error(mut p, "expected string literal inside import() type", p.tok.span)
+        ""
+    }
+    // Optional import attributes inside `import("./mod", { with: { ... } })`
+    if p_eat(mut p, .Comma) {
+        let _ = parse_ts_type(mut p)
+    }
+    let _ = p_expect_closing(mut p, .RParen, open)
+    let qualifier: Option<TsEntityName> = if p_eat(mut p, .Dot) {
+        .Some(parse_ts_entity_name(mut p))
+    } else {
+        .None
+    }
+    let type_args: Option<Vec<TypeId>> = if (p_at(p, .LAngle) || p_at(p, .ShiftLeft)) && !p.tok.has_newline_before {
+        .Some(parse_ts_type_arguments(mut p))
+    } else {
+        .None
+    }
+    p.arena.alloc_type(
+        .ImportType { arg: move arg, qualifier: move qualifier, type_args: move type_args },
+        p_end_span(p, start),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Object Type Literals & Mapped Types
+// ---------------------------------------------------------------------------
+
+priv fn looks_like_mapped_type(mut p: Parser) -> bool {
+    let cp = p_checkpoint(p)
+    // Already positioned right after `{`
+    if p_at(p, .Plus) || p_at(p, .Minus) {
+        p_advance(mut p)
+        if !p_at(p, .Readonly) {
+            p_rewind(mut p, cp)
+            return false
+        }
+        p_advance(mut p)
+    } else if p_at(p, .Readonly) {
+        p_advance(mut p)
+    }
+    let matched = if p_eat(mut p, .LBrack) {
+        if p.tok.kind.is_identifier() {
+            p_advance(mut p)
+            p_at(p, .In)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    p_rewind(mut p, cp)
+    matched
+}
+
+priv fn parse_ts_object_or_mapped_type(mut p: Parser) -> TypeId {
+    let start = p_start(p)
+    let open = p.tok.span
+    p_advance(mut p) // `{`
+    if looks_like_mapped_type(mut p) {
+        let readonly_mod: TsMappedMod = if p_eat(mut p, .Plus) {
+            let _ = p_expect(mut p, .Readonly)
+            .Plus
+        } else if p_eat(mut p, .Minus) {
+            let _ = p_expect(mut p, .Readonly)
+            .Minus
+        } else if p_eat(mut p, .Readonly) {
+            .Present
+        } else {
+            .Absent
+        }
+        let brack = p.tok.span
+        let _ = p_expect(mut p, .LBrack)
+        let key_name = p_parse_binding_ident(mut p)
+        let _ = p_expect(mut p, .In)
+        let saved_dis = p.ctx.disallow_conditional_type
+        p.ctx.disallow_conditional_type = false
+        let constraint = parse_ts_type(mut p)
+        let name_type: Option<TypeId> = if p_eat(mut p, .As) {
+            .Some(parse_ts_type(mut p))
+        } else {
+            .None
+        }
+        let _ = p_expect_closing(mut p, .RBrack, brack)
+        let optional_mod: TsMappedMod = if p_eat(mut p, .Plus) {
+            let _ = p_expect(mut p, .Question)
+            .Plus
+        } else if p_eat(mut p, .Minus) {
+            let _ = p_expect(mut p, .Question)
+            .Minus
+        } else if p_eat(mut p, .Question) {
+            .Present
+        } else {
+            .Absent
+        }
+        let value_type: Option<TypeId> = if p_eat(mut p, .Colon) {
+            .Some(parse_ts_type(mut p))
+        } else {
+            .None
+        }
+        p.ctx.disallow_conditional_type = saved_dis
+        let _ = p_eat(mut p, .Semicolon) || p_eat(mut p, .Comma)
+        let _ = p_expect_closing(mut p, .RBrace, open)
+        return p.arena.alloc_type(
+            .Mapped {
+                key_name: move key_name,
+                constraint,
+                name_type,
+                value_type,
+                readonly_mod,
+                optional_mod,
+            },
+            p_end_span(p, start),
+        )
+    }
+
+    let members = parse_ts_type_members(mut p, open)
+    p.arena.alloc_type(.TypeLit(move members), p_end_span(p, start))
+}
+
+priv fn parse_ts_type_members(mut p: Parser, open: Span) -> Vec<TsMemberId> {
+    let members: Vec<TsMemberId> = []
+    while !p_at(p, .RBrace) && !p_at(p, .Eof) {
+        if p_eat(mut p, .Semicolon) || p_eat(mut p, .Comma) {
+            continue
+        }
+        let mstart = p_start(p)
+        let member = parse_ts_type_member(mut p)
+        members.push(member)
+        if !p_eat(mut p, .Semicolon) && !p_eat(mut p, .Comma) {
+            if !p_at(p, .RBrace) && !p.tok.has_newline_before {
+                // Ensure forward progress if syntax error inside object type
+                if p_start(p) == mstart {
+                    p_advance(mut p)
+                }
+            }
+        }
+    }
+    let _ = p_expect_closing(mut p, .RBrace, open)
+    members
+}
+
+priv fn parse_ts_type_member(mut p: Parser) -> TsMemberId {
+    let start = p_start(p)
+
+    // Call signature: `<T>?(params): Ret`
+    if p_at(p, .LParen) || p_at(p, .LAngle) {
+        let tps: Option<Vec<TypeParamId>> = if p_at(p, .LAngle) {
+            .Some(parse_ts_type_params(mut p))
+        } else {
+            .None
+        }
+        let params = parse_formal_params(mut p, false)
+        let ret: Option<TypeId> = if p_at(p, .Colon) {
+            .Some(parse_ts_return_type_annotation(mut p))
+        } else {
+            .None
+        }
+        return p.arena.alloc_ts_member(
+            .CallSignature { type_params: move tps, params: move params, return_type: ret },
+            p_end_span(p, start),
+        )
+    }
+
+    // Construct signature: `new <T>?(params): Ret`
+    if p_at(p, .New) {
+        let nk = p_peek_kind(mut p)
+        if nk is .LParen | .LAngle {
+            p_advance(mut p)
+            let tps: Option<Vec<TypeParamId>> = if p_at(p, .LAngle) {
+                .Some(parse_ts_type_params(mut p))
+            } else {
+                .None
+            }
+            let params = parse_formal_params(mut p, false)
+            let ret: Option<TypeId> = if p_at(p, .Colon) {
+                .Some(parse_ts_return_type_annotation(mut p))
+            } else {
+                .None
+            }
+            return p.arena.alloc_ts_member(
+                .ConstructSignature { type_params: move tps, params: move params, return_type: ret },
+                p_end_span(p, start),
+            )
+        }
+    }
+
+    // Optional `readonly` modifier (only if not followed by `:` / `?` / `(` / `<` / `;` / `,` / `}`)
+    let is_readonly = false
+    if p_at(p, .Readonly) {
+        let nk = p_peek_kind(mut p)
+        if !(nk is .Colon | .Question | .LParen | .LAngle | .Semicolon | .Comma | .RBrace) {
+            is_readonly = true
+            p_advance(mut p)
+        }
+    }
+
+    // Index signature: `[key: string]: Value`
+    if p_at(p, .LBrack) {
+        let cp = p_checkpoint(p)
+        p_advance(mut p) // `[`
+        if p.tok.kind.is_identifier() && p_peek_kind(mut p) is .Colon {
+            let param_name = p_parse_binding_ident(mut p)
+            let param_type = parse_ts_type_annotation(mut p)
+            let _ = p_expect(mut p, .RBrack)
+            let value_type = parse_ts_type_annotation(mut p)
+            return p.arena.alloc_ts_member(
+                .IndexSignature {
+                    param_name: move param_name,
+                    param_type,
+                    value_type,
+                    is_readonly,
+                },
+                p_end_span(p, start),
+            )
+        }
+        p_rewind(mut p, cp)
+    }
+
+    // Getter / Setter signature: `get foo(): T` / `set foo(v: T)`
+    let method_kind: MethodKind = .Method
+    if (p_at(p, .Get) || p_at(p, .Set)) {
+        let nk = p_peek_kind(mut p)
+        if !(nk is .Colon | .Question | .LParen | .LAngle | .Semicolon | .Comma | .RBrace) {
+            method_kind = if p_at(p, .Get) { .Get } else { .Set }
+            p_advance(mut p)
+        }
+    }
+
+    let key = p_parse_prop_key(mut p)
+    let is_optional = p_eat(mut p, .Question)
+
+    // Method signature: `foo?<T>(params): Ret`
+    if p_at(p, .LParen) || p_at(p, .LAngle) {
+        let tps: Option<Vec<TypeParamId>> = if p_at(p, .LAngle) {
+            .Some(parse_ts_type_params(mut p))
+        } else {
+            .None
+        }
+        let params = parse_formal_params(mut p, false)
+        let ret: Option<TypeId> = if p_at(p, .Colon) {
+            .Some(parse_ts_return_type_annotation(mut p))
+        } else {
+            .None
+        }
+        return p.arena.alloc_ts_member(
+            .Method {
+                key: move key,
+                type_params: move tps,
+                params: move params,
+                return_type: ret,
+                is_optional,
+                method_kind,
+            },
+            p_end_span(p, start),
+        )
+    }
+
+    // Property signature: `readonly? prop?: Type`
+    let type_ann: Option<TypeId> = if p_at(p, .Colon) {
+        .Some(parse_ts_type_annotation(mut p))
+    } else {
+        .None
+    }
+    p.arena.alloc_ts_member(
+        .Property { key: move key, type_ann, is_readonly, is_optional },
+        p_end_span(p, start),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// TypeScript Declarations (`interface`, `type`, `enum`, `namespace`/`module`)
+// ---------------------------------------------------------------------------
+
+priv fn parse_ts_heritage_list(mut p: Parser) -> Vec<TsHeritage> {
+    let list: Vec<TsHeritage> = []
+    while true {
+        let hstart = p_start(p)
+        let expr = parse_ts_heritage_expr(mut p)
+        let type_args: Option<Vec<TypeId>> = if p_at(p, .LAngle) || p_at(p, .ShiftLeft) {
+            .Some(parse_ts_type_arguments(mut p))
+        } else {
+            .None
+        }
+        list.push(TsHeritage { expr, type_args: move type_args, span: p_end_span(p, hstart) })
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    list
+}
+
+priv fn parse_ts_heritage_expr(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    let id = p_parse_ident_name(mut p)
+    let cur = p.arena.alloc_expr(.Ident(move id.name), id.span)
+    while p_eat(mut p, .Dot) {
+        let prop = p_parse_ident_name(mut p)
+        let sp = p_end_span(p, start)
+        cur = p.arena.alloc_expr(.Member { object: cur, property: .Ident(move prop), optional: false }, sp)
+    }
+    cur
+}
+
+priv fn parse_ts_interface_decl(mut p: Parser, start: u64, declare: bool) -> StmtId {
+    let _ = p_expect(mut p, .Interface)
+    let id = p_parse_binding_ident(mut p)
+    let type_params: Option<Vec<TypeParamId>> = if p_at(p, .LAngle) {
+        .Some(parse_ts_type_params(mut p))
+    } else {
+        .None
+    }
+    let extends_list: Vec<TsHeritage> = if p_eat(mut p, .Extends) {
+        parse_ts_heritage_list(mut p)
+    } else {
+        []
+    }
+    let open = p.tok.span
+    let body: Vec<TsMemberId> = if p_expect(mut p, .LBrace) {
+        parse_ts_type_members(mut p, open)
+    } else {
+        []
+    }
+    let sp = p_end_span(p, start)
+    p.arena.alloc_stmt(
+        .TsInterfaceDecl {
+            id: move id,
+            type_params: move type_params,
+            extends_list: move extends_list,
+            body: move body,
+            declare,
+        },
+        sp,
+    )
+}
+
+priv fn parse_ts_type_alias_decl(mut p: Parser, start: u64, declare: bool) -> StmtId {
+    let _ = p_expect(mut p, .Type)
+    let id = p_parse_binding_ident(mut p)
+    let type_params: Option<Vec<TypeParamId>> = if p_at(p, .LAngle) {
+        .Some(parse_ts_type_params(mut p))
+    } else {
+        .None
+    }
+    let _ = p_expect(mut p, .Eq)
+    let type_ann = parse_ts_type(mut p)
+    p_asi(mut p)
+    let sp = p_end_span(p, start)
+    p.arena.alloc_stmt(
+        .TsTypeAliasDecl { id: move id, type_params: move type_params, type_ann, declare },
+        sp,
+    )
+}
+
+priv fn parse_ts_enum_decl(mut p: Parser, start: u64, is_const: bool, declare: bool) -> StmtId {
+    let _ = p_expect(mut p, .Enum)
+    let id = p_parse_binding_ident(mut p)
+    let open = p.tok.span
+    let members: Vec<TsEnumMember> = []
+    if p_expect(mut p, .LBrace) {
+        while !p_at(p, .RBrace) && !p_at(p, .Eof) {
+            let mstart = p_start(p)
+            let name_is_str = false
+            let mname = if p_at(p, .Str) {
+                name_is_str = true
+                let s = p.cur_str.clone()
+                p_advance(mut p)
+                s
+            } else {
+                p_parse_ident_name(mut p).name
+            }
+            let init: Option<ExprId> = if p_eat(mut p, .Eq) {
+                let saved_in = p.ctx.in_allowed
+                p.ctx.in_allowed = true
+                let e = parse_assignment_expr(mut p)
+                p.ctx.in_allowed = saved_in
+                .Some(e)
+            } else {
+                .None
+            }
+            members.push(TsEnumMember {
+                name: move mname,
+                name_is_str,
+                init,
+                span: p_end_span(p, mstart),
+            })
+            if !p_eat(mut p, .Comma) {
+                break
+            }
+        }
+        let _ = p_expect_closing(mut p, .RBrace, open)
+    }
+    let sp = p_end_span(p, start)
+    p.arena.alloc_stmt(.TsEnumDecl { id: move id, members: move members, is_const, declare }, sp)
+}
+
+priv fn parse_ts_module_decl(mut p: Parser, start: u64, declare: bool) -> StmtId {
+    let kind: TsModuleKind = if p_eat(mut p, .Namespace) {
+        .Namespace
+    } else if p_eat(mut p, .Module) {
+        .Module
+    } else if p_eat(mut p, .Global) {
+        .Global
+    } else {
+        .Namespace
+    }
+
+    if kind is .Global {
+        let gname = TsModuleName.Ident(Ident { name: "global", span: p_end_span(p, start) })
+        let body: Option<TsModuleBody> = if p_at(p, .LBrace) {
+            .Some(.Block(parse_ts_module_block(mut p, declare)))
+        } else {
+            p_asi(mut p)
+            .None
+        }
+        return p.arena.alloc_stmt(
+            .TsModuleDecl { id: move gname, body: move body, kind: .Global, declare },
+            p_end_span(p, start),
+        )
+    }
+
+    let id: TsModuleName = if p_at(p, .Str) {
+        let val = p.cur_str.clone()
+        let raw = p.cur_extra.clone()
+        let sp = p.tok.span
+        p_advance(mut p)
+        .Str { value: move val, raw: move raw, span: sp }
+    } else {
+        .Ident(p_parse_ident_name(mut p))
+    }
+
+    let body: Option<TsModuleBody> = if p_eat(mut p, .Dot) {
+        let nested = parse_ts_nested_namespace(mut p, declare)
+        .Some(.Nested(nested))
+    } else if p_at(p, .LBrace) {
+        .Some(.Block(parse_ts_module_block(mut p, declare)))
+    } else {
+        p_asi(mut p)
+        .None
+    }
+
+    p.arena.alloc_stmt(
+        .TsModuleDecl { id: move id, body: move body, kind, declare },
+        p_end_span(p, start),
+    )
+}
+
+priv fn parse_ts_nested_namespace(mut p: Parser, declare: bool) -> StmtId {
+    let start = p_start(p)
+    let id = TsModuleName.Ident(p_parse_ident_name(mut p))
+    let body: Option<TsModuleBody> = if p_eat(mut p, .Dot) {
+        .Some(.Nested(parse_ts_nested_namespace(mut p, declare)))
+    } else if p_at(p, .LBrace) {
+        .Some(.Block(parse_ts_module_block(mut p, declare)))
+    } else {
+        p_asi(mut p)
+        .None
+    }
+    p.arena.alloc_stmt(
+        .TsModuleDecl { id: move id, body: move body, kind: .Namespace, declare },
+        p_end_span(p, start),
+    )
+}
+
+priv fn parse_ts_module_block(mut p: Parser, declare: bool) -> Vec<StmtId> {
+    let open = p.tok.span
+    let _ = p_expect(mut p, .LBrace)
+    let saved_amb = p.ctx.in_ambient
+    if declare {
+        p.ctx.in_ambient = true
+    }
+    let stmts: Vec<StmtId> = []
+    while !p_at(p, .RBrace) && !p_at(p, .Eof) {
+        let before = p_start(p)
+        stmts.push(parse_stmt_or_decl(mut p, true))
+        if p_start(p) == before && !p_at(p, .RBrace) && !p_at(p, .Eof) {
+            p_recover_stmt(mut p, before)
+        }
+    }
+    p.ctx.in_ambient = saved_amb
+    let _ = p_expect_closing(mut p, .RBrace, open)
+    stmts
+}

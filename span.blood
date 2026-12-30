@@ -1,0 +1,317 @@
+/// Source types, byte spans, line/column lookup tables, and rich diagnostics.
+namespace oxc_parser
+
+/// Language and module configuration for parsing JS, TS, JSX, TSX, and `.d.ts`.
+@derive(Copy, Eq, Show)
+pub enum SourceType {
+    /// Standard JavaScript script or unambiguous `.js` file.
+    Js
+    /// ECMAScript module (`.mjs`).
+    Mjs
+    /// CommonJS module (`.cjs`).
+    Cjs
+    /// JavaScript with JSX syntax (`.jsx`).
+    Jsx
+    /// TypeScript (`.ts` / `.mts` / `.cts`).
+    Ts
+    /// TypeScript with JSX syntax (`.tsx`).
+    Tsx
+    /// TypeScript ambient declaration file (`.d.ts`).
+    Dts
+}
+
+/// Infer a `SourceType` from a file path or extension string.
+pub fn SourceType.from_path(path: str) -> SourceType {
+    if path.ends_with(".d.ts") || path.ends_with(".d.mts") || path.ends_with(".d.cts") {
+        return .Dts
+    }
+    if path.ends_with(".tsx") {
+        return .Tsx
+    }
+    if path.ends_with(".ts") || path.ends_with(".mts") || path.ends_with(".cts") {
+        return .Ts
+    }
+    if path.ends_with(".jsx") {
+        return .Jsx
+    }
+    if path.ends_with(".mjs") {
+        return .Mjs
+    }
+    if path.ends_with(".cjs") {
+        return .Cjs
+    }
+    .Js
+}
+
+/// True when TypeScript syntax is enabled (`Ts`, `Tsx`, `Dts`).
+pub fn SourceType.is_typescript(st: SourceType) -> bool {
+    st is .Ts | .Tsx | .Dts
+}
+
+/// True when JavaScript without TypeScript syntax (`Js`, `Mjs`, `Cjs`, `Jsx`).
+pub fn SourceType.is_javascript(st: SourceType) -> bool {
+    !st.is_typescript()
+}
+
+/// True when parsing an ambient `.d.ts` declaration file.
+pub fn SourceType.is_typescript_definition(st: SourceType) -> bool {
+    st is .Dts
+}
+
+/// True when JSX syntax is enabled (`Jsx`, `Tsx`).
+pub fn SourceType.is_jsx(st: SourceType) -> bool {
+    st is .Jsx | .Tsx
+}
+
+/// True when ES module syntax (`import`/`export`) is treated as module mode.
+pub fn SourceType.is_module(st: SourceType) -> bool {
+    st is .Mjs | .Jsx | .Ts | .Tsx | .Dts
+}
+
+/// True when CommonJS mode (`.cjs`), allowing top-level `return`.
+pub fn SourceType.is_commonjs(st: SourceType) -> bool {
+    st is .Cjs
+}
+
+/// True when classic script mode (`.js`).
+pub fn SourceType.is_script(st: SourceType) -> bool {
+    st is .Js
+}
+
+/// Canonical ESTree `sourceType` string (`"script"`, `"module"`, or `"commonjs"`).
+pub fn SourceType.estree_kind(st: SourceType) -> str {
+    match st {
+        .Js => "script",
+        .Cjs => "commonjs",
+        .Mjs | .Jsx | .Ts | .Tsx | .Dts => "module",
+    }
+}
+
+/// Half-open UTF-8 byte range `[start, end)` within a source buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct a span from `[start, end)`.
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Construct a zero-width span at byte `offset`.
+pub fn Span.empty(offset: u64) -> Span {
+    Span { start: offset, end: offset }
+}
+
+/// Merge two spans covering from `a.start` to `b.end`.
+pub fn Span.merge(a: Span, b: Span) -> Span {
+    let s = if a.start < b.start { a.start } else { b.start }
+    let e = if a.end > b.end { a.end } else { b.end }
+    Span { start: s, end: e }
+}
+
+/// Length of the span in bytes.
+pub fn Span.len(sp: Span) -> u64 {
+    if sp.end >= sp.start { sp.end - sp.start } else { 0 }
+}
+
+/// True when `start == end`.
+pub fn Span.is_empty(sp: Span) -> bool {
+    sp.start >= sp.end
+}
+
+/// Extract the borrowed source slice covered by `sp`, clamped safely to UTF-8 boundaries.
+pub fn Span.source_text(sp: Span, source: str) -> view str {
+    let n = source.len()
+    let s = if sp.start <= n { source.floor_char_boundary(sp.start) } else { n }
+    let e = if sp.end <= n { source.floor_char_boundary(sp.end) } else { n }
+    let final_e = if e >= s { e } else { s }
+    source[s..final_e]
+}
+
+/// One-based `(line, column)` location in a source file.
+@derive(Copy, Eq, Show)
+pub struct LineCol {
+    pub line: u64
+    pub column: u64
+}
+
+/// Precomputed table of byte offsets where each line starts, for O(log N) lookup.
+@derive(Eq, Show)
+pub struct LineIndex {
+    pub line_starts: Vec<u64>
+    pub source_len: u64
+}
+
+/// Build a line-offset index for `source`, handling `\n`, `\r\n`, `\r`, LS (U+2028), and PS (U+2029).
+pub fn LineIndex.build(source: str) -> LineIndex {
+    let starts: Vec<u64> = [0u64]
+    let n = source.len()
+    let i: u64 = 0
+    while i < n {
+        let b = source.byte(i)
+        if b == '\n' {
+            i += 1
+            starts.push(i)
+        } else if b == '\r' {
+            i += 1
+            if i < n && source.byte(i) == '\n' {
+                i += 1
+            }
+            starts.push(i)
+        } else if b == 0xE2u8 && i + 2 < n && source.byte(i + 1) == 0x80u8 {
+            let b2 = source.byte(i + 2)
+            if b2 == 0xA8u8 || b2 == 0xA9u8 {
+                i += 3
+                starts.push(i)
+            } else {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+    }
+    LineIndex { line_starts: move starts, source_len: n }
+}
+
+/// Number of lines tracked by the index (at least 1).
+pub fn LineIndex.line_count(idx: LineIndex) -> u64 {
+    idx.line_starts.len()
+}
+
+/// Convert a byte offset into a 1-based `(line, column)` position (counting UTF-8 code points).
+pub fn LineIndex.line_col(idx: LineIndex, source: str, offset: u64) -> LineCol {
+    let clamped = if offset <= idx.source_len { offset } else { idx.source_len }
+    let count = idx.line_starts.len()
+    if count == 0 {
+        return LineCol { line: 1, column: 1 }
+    }
+    // Binary search for greatest line_starts[mid] <= clamped.
+    let lo: u64 = 0
+    let hi: u64 = count
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.line_starts[mid] <= clamped {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let line_start = idx.line_starts[lo]
+    let col: u64 = 1
+    let pos = line_start
+    let limit = source.floor_char_boundary(clamped)
+    while pos < limit {
+        let step = std.text.scalar_len(source.byte(pos))
+        if step == 0 || pos + step > limit {
+            break
+        }
+        pos += step
+        col += 1
+    }
+    LineCol { line: lo + 1, column: col }
+}
+
+/// Return the source line text for a 1-based `line` number without trailing line terminator.
+pub fn LineIndex.line_text(idx: LineIndex, source: str, line: u64) -> view str {
+    let count = idx.line_starts.len()
+    if line == 0 || line > count {
+        return ""
+    }
+    let start = idx.line_starts[line - 1]
+    let raw_end = if line < count { idx.line_starts[line] } else { source.len() }
+    let end = raw_end
+    if end > start && source.byte(end - 1) == '\n' {
+        end -= 1
+    }
+    if end > start && source.byte(end - 1) == '\r' {
+        end -= 1
+    }
+    if end >= start + 3 && source.byte(end - 3) == 0xE2u8 && source.byte(end - 2) == 0x80u8 {
+        let last = source.byte(end - 1)
+        if last == 0xA8u8 || last == 0xA9u8 {
+            end -= 3
+        }
+    }
+    let safe_start = source.floor_char_boundary(start)
+    let safe_end = source.floor_char_boundary(end)
+    if safe_end < safe_start { "" } else { source[safe_start..safe_end] }
+}
+
+/// Severity level of a lexer or parser diagnostic.
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Error
+    Warning
+}
+
+/// Structured lexer or parser diagnostic with byte span and optional help note.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub message: str
+    pub span: Span
+    pub severity: Severity
+    pub help: Option<str>
+}
+
+/// Create an error diagnostic at `span`.
+pub fn Diagnostic.error(message: str, span: Span) -> Diagnostic {
+    Diagnostic { message: message.clone(), span, severity: .Error, help: .None }
+}
+
+/// Create an error diagnostic with an explanatory `help` note.
+pub fn Diagnostic.error_with_help(message: str, span: Span, help: str) -> Diagnostic {
+    Diagnostic { message: message.clone(), span, severity: .Error, help: .Some(help.clone()) }
+}
+
+/// Create a warning diagnostic at `span`.
+pub fn Diagnostic.warning(message: str, span: Span) -> Diagnostic {
+    Diagnostic { message: message.clone(), span, severity: .Warning, help: .None }
+}
+
+/// Render a human-readable diagnostic with line/column, source excerpt, and `^` underline.
+pub fn Diagnostic.format_rich(d: Diagnostic, source: str, filename: str) -> str {
+    let idx = LineIndex.build(source)
+    let start_lc = idx.line_col(source, d.span.start)
+    let end_lc = idx.line_col(source, d.span.end)
+    let sev = match d.severity {
+        .Error => "error",
+        .Warning => "warning",
+    }
+    let line_num_str = "${start_lc.line}"
+    let pad_len = line_num_str.len()
+    let line_src = idx.line_text(source, start_lc.line)
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("$sev: ${d.message}\n")
+    repeat_byte(mut out, ' ', pad_len)
+    out.push_str(" --> $filename:${start_lc.line}:${start_lc.column}\n")
+    repeat_byte(mut out, ' ', pad_len)
+    out.push_str(" |\n")
+    out.push_str("$line_num_str | $line_src\n")
+    repeat_byte(mut out, ' ', pad_len)
+    out.push_str(" | ")
+    let caret_offset = if start_lc.column > 0 { start_lc.column - 1 } else { 0 }
+    repeat_byte(mut out, ' ', caret_offset)
+    let caret_width: u64 = if end_lc.line == start_lc.line && end_lc.column > start_lc.column {
+        end_lc.column - start_lc.column
+    } else {
+        1
+    }
+    repeat_byte(mut out, '^', caret_width)
+    if d.help is .Some(h) {
+        out.push_str("\n")
+        repeat_byte(mut out, ' ', pad_len)
+        out.push_str(" = help: $h")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn repeat_byte(mut out: std.bytes.Bytes, ch: u8, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(ch)
+        i += 1
+    }
+}

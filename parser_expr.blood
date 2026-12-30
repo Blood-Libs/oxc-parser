@@ -1,0 +1,1210 @@
+/// Pratt expression parser, assignment & cover-grammar arrow functions, optional chaining,
+/// template literals, regex re-lexing, object/array literals, and TypeScript expressions.
+namespace oxc_parser
+
+// ---------------------------------------------------------------------------
+// Sequence & Assignment Expressions
+// ---------------------------------------------------------------------------
+
+/// Parse a comma-separated sequence expression (`a, b, c`) or single assignment expression.
+priv fn parse_expr(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    let first = parse_assignment_expr(mut p)
+    if !p_at(p, .Comma) {
+        return first
+    }
+    let items: Vec<ExprId> = [first]
+    while p_eat(mut p, .Comma) {
+        items.push(parse_assignment_expr(mut p))
+    }
+    p.arena.alloc_expr(.Sequence(move items), p_end_span(p, start))
+}
+
+/// Parse an assignment, arrow function, `yield`, or conditional expression.
+priv fn parse_assignment_expr(mut p: Parser) -> ExprId {
+    if !p_enter_depth(mut p) {
+        return p.arena.alloc_expr(.Error, p.tok.span)
+    }
+    let res = parse_assignment_expr_inner(mut p)
+    p_leave_depth(mut p)
+    res
+}
+
+priv fn parse_assignment_expr_inner(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+
+    // `yield` / `yield*` inside generator context
+    if p_at(p, .Yield) && p.ctx.in_yield {
+        return parse_yield_expr(mut p)
+    }
+
+    // `async` arrow functions: `async x => ...`, `async (...) => ...`, `async <T>(...) => ...`
+    if p_at(p, .Async) && !p.tok.escaped {
+        let next = p_peek_token(mut p)
+        if !next.has_newline_before {
+            if next.kind is .LParen || (p_is_ts(p) && next.kind is .LAngle) {
+                let cp = p_checkpoint(p)
+                let arrow_opt = try_parse_async_arrow(mut p, start)
+                if arrow_opt is .Some(eid) {
+                    return eid
+                }
+                p_rewind(mut p, cp)
+            } else if next.kind.is_binding_identifier() {
+                let cp = p_checkpoint(p)
+                p_advance(mut p) // `async`
+                let param_tok = p.tok
+                let param_id = p_parse_binding_ident(mut p)
+                if p_at(p, .Arrow) && !p.tok.has_newline_before {
+                    let pat = p.arena.alloc_pat(
+                        .Ident { name: move param_id.name, type_ann: .None, optional: false },
+                        param_tok.span,
+                    )
+                    let pid = p.arena.alloc_param(Param {
+                        pat,
+                        decorators: [],
+                        accessibility: .None,
+                        is_readonly: false,
+                        is_override: false,
+                        span: param_tok.span,
+                    })
+                    return parse_arrow_body(mut p, start, .None, [pid], .None, true)
+                }
+                p_rewind(mut p, cp)
+            }
+        }
+    }
+
+    // Single-identifier arrow function: `x => ...`
+    if p.tok.kind.is_binding_identifier() {
+        let next = p_peek_token(mut p)
+        if next.kind is .Arrow && !next.has_newline_before {
+            let id = p_parse_binding_ident(mut p)
+            let pat = p.arena.alloc_pat(
+                .Ident { name: move id.name, type_ann: .None, optional: false },
+                id.span,
+            )
+            let pid = p.arena.alloc_param(Param {
+                pat,
+                decorators: [],
+                accessibility: .None,
+                is_readonly: false,
+                is_override: false,
+                span: id.span,
+            })
+            return parse_arrow_body(mut p, start, .None, [pid], .None, false)
+        }
+    }
+
+    // Parenthesized arrow function: `(...) => ...` / `(...): Ret => ...`
+    if p_at(p, .LParen) {
+        let cp = p_checkpoint(p)
+        let arrow_opt = try_parse_paren_arrow(mut p, start, false)
+        if arrow_opt is .Some(eid) {
+            return eid
+        }
+        p_rewind(mut p, cp)
+    }
+
+    // Generic arrow function in `.ts` (non-JSX): `<T>(...) => ...`
+    if p_is_ts(p) && !p_is_jsx(p) && p_at(p, .LAngle) {
+        let cp = p_checkpoint(p)
+        let arrow_opt = try_parse_generic_arrow(mut p)
+        if arrow_opt is .Some(eid) {
+            return eid
+        }
+        p_rewind(mut p, cp)
+    }
+
+    // Generic arrow function vs JSX in `.tsx`
+    if p_is_jsx(p) && p_at(p, .LAngle) {
+        let first = parse_jsx_or_generic_arrow(mut p)
+        // If it turned out to be an arrow function, it cannot be followed by binary/conditional directly
+        if p.arena.exprs[first.id].kind is .ArrowFunc { .. } {
+            return first
+        }
+        let lhs = parse_postfix_chain(mut p, first, start)
+        return finish_assignment_or_binary(mut p, lhs, start)
+    }
+
+    let lhs = parse_binary_expr(mut p, 1)
+    finish_assignment_from_binary(mut p, lhs, start)
+}
+
+priv fn finish_assignment_or_binary(mut p: Parser, lhs_unary: ExprId, start: u64) -> ExprId {
+    let bin = parse_binary_rhs(mut p, lhs_unary, start, 1, false)
+    finish_assignment_from_binary(mut p, bin, start)
+}
+
+priv fn finish_assignment_from_binary(mut p: Parser, lhs: ExprId, start: u64) -> ExprId {
+    // Assignment operator (`=`, `+=`, `??=`, `||=`, `&&=`, ...)
+    if p.tok.kind.is_assignment_op() {
+        let op = token_to_assign_op(p.tok.kind)
+        p_advance(mut p)
+        let target = expr_to_assign_pat(mut p, lhs)
+        let rhs = parse_assignment_expr(mut p)
+        return p.arena.alloc_expr(.Assign { op, left: target, right: rhs }, p_end_span(p, start))
+    }
+
+    // Conditional ternary (`cond ? cons : alt`)
+    if p_eat(mut p, .Question) {
+        let saved_in = p.ctx.in_allowed
+        p.ctx.in_allowed = true
+        let cons = parse_assignment_expr(mut p)
+        p.ctx.in_allowed = saved_in
+        let _ = p_expect(mut p, .Colon)
+        let alt = parse_assignment_expr(mut p)
+        return p.arena.alloc_expr(
+            .Conditional { cond: lhs, consequent: cons, alternate: alt },
+            p_end_span(p, start),
+        )
+    }
+
+    lhs
+}
+
+priv fn parse_yield_expr(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    p_advance(mut p) // `yield`
+    if p.tok.has_newline_before
+        || p.tok.kind is .Semicolon | .RBrace | .RParen | .RBrack | .Comma | .Colon | .Eof
+    {
+        return p.arena.alloc_expr(.Yield { arg: .None, delegate: false }, p_end_span(p, start))
+    }
+    let delegate = p_eat(mut p, .Star)
+    let arg = parse_assignment_expr(mut p)
+    p.arena.alloc_expr(.Yield { arg: .Some(arg), delegate }, p_end_span(p, start))
+}
+
+// ---------------------------------------------------------------------------
+// Arrow Function Speculative Parsing
+// ---------------------------------------------------------------------------
+
+priv fn try_parse_paren_arrow(mut p: Parser, start: u64, is_async: bool) -> Option<ExprId> {
+    let err_before = p.errors.len()
+    let params = parse_formal_params(mut p, true)
+    if p.errors.len() != err_before {
+        return .None
+    }
+    let ret: Option<TypeId> = if p_is_ts(p) && p_at(p, .Colon) {
+        let r = parse_ts_return_type_annotation(mut p)
+        if p.errors.len() != err_before {
+            return .None
+        }
+        .Some(r)
+    } else {
+        .None
+    }
+    if !p_at(p, .Arrow) || p.tok.has_newline_before {
+        return .None
+    }
+    .Some(parse_arrow_body(mut p, start, .None, move params, ret, is_async))
+}
+
+priv fn try_parse_async_arrow(mut p: Parser, start: u64) -> Option<ExprId> {
+    p_advance(mut p) // `async`
+    if p_is_ts(p) && p_at(p, .LAngle) {
+        let err_before = p.errors.len()
+        let tps = parse_ts_type_params(mut p)
+        if p.errors.len() != err_before || !p_at(p, .LParen) {
+            return .None
+        }
+        let params = parse_formal_params(mut p, true)
+        if p.errors.len() != err_before {
+            return .None
+        }
+        let ret: Option<TypeId> = if p_at(p, .Colon) {
+            let r = parse_ts_return_type_annotation(mut p)
+            if p.errors.len() != err_before {
+                return .None
+            }
+            .Some(r)
+        } else {
+            .None
+        }
+        if !p_at(p, .Arrow) || p.tok.has_newline_before {
+            return .None
+        }
+        return .Some(parse_arrow_body(mut p, start, .Some(move tps), move params, ret, true))
+    }
+    if p_at(p, .LParen) {
+        return try_parse_paren_arrow(mut p, start, true)
+    }
+    .None
+}
+
+priv fn try_parse_generic_arrow(mut p: Parser) -> Option<ExprId> {
+    let start = p_start(p)
+    let err_before = p.errors.len()
+    let tps = parse_ts_type_params(mut p)
+    if p.errors.len() != err_before || !p_at(p, .LParen) {
+        return .None
+    }
+    let params = parse_formal_params(mut p, true)
+    if p.errors.len() != err_before {
+        return .None
+    }
+    let ret: Option<TypeId> = if p_at(p, .Colon) {
+        let r = parse_ts_return_type_annotation(mut p)
+        if p.errors.len() != err_before {
+            return .None
+        }
+        .Some(r)
+    } else {
+        .None
+    }
+    if !p_at(p, .Arrow) || p.tok.has_newline_before {
+        return .None
+    }
+    .Some(parse_arrow_body(mut p, start, .Some(move tps), move params, ret, false))
+}
+
+priv fn parse_arrow_body(
+    mut p: Parser,
+    start: u64,
+    move type_params: Option<Vec<TypeParamId>>,
+    move params: Vec<ParamId>,
+    return_type: Option<TypeId>,
+    is_async: bool,
+) -> ExprId {
+    let _ = p_expect(mut p, .Arrow)
+    let saved_ctx = p.ctx
+    p.ctx.in_yield = false
+    p.ctx.in_await = is_async
+    p.ctx.in_return = true
+    let body: ArrowBody = if p_at(p, .LBrace) {
+        p.ctx.in_allowed = true
+        .Block(parse_block_stmt(mut p))
+    } else {
+        p.ctx.in_allowed = saved_ctx.in_allowed
+        .Expr(parse_assignment_expr(mut p))
+    }
+    p.ctx = saved_ctx
+    p.arena.alloc_expr(
+        .ArrowFunc {
+            type_params: move type_params,
+            params: move params,
+            return_type,
+            body,
+            is_async,
+        },
+        p_end_span(p, start),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Pratt Binary / Logical / TS `as` & `satisfies` Expressions
+// ---------------------------------------------------------------------------
+
+priv fn binary_prec(kind: TokenKind, in_allowed: bool, is_ts: bool, has_nl: bool) -> u64 {
+    match kind {
+        .Pipe2 | .Question2 => 1,
+        .Amp2 => 2,
+        .Pipe => 3,
+        .Caret => 4,
+        .Amp => 5,
+        .Eq2 | .Neq | .Eq3 | .Neq2 => 6,
+        .LAngle | .LtEq | .RAngle | .GtEq | .Instanceof => 7,
+        .In => if in_allowed { 7 } else { 0 },
+        .As | .Satisfies => if is_ts && !has_nl { 7 } else { 0 },
+        .ShiftLeft | .ShiftRight | .ShiftRight3 => 8,
+        .Plus | .Minus => 9,
+        .Star | .Slash | .Percent => 10,
+        .Star2 => 11,
+        _ => 0,
+    }
+}
+
+priv fn parse_binary_expr(mut p: Parser, min_prec: u64) -> ExprId {
+    let start = p_start(p)
+    let lhs = parse_unary_expr(mut p)
+    let is_lhs_unary = p.arena.exprs[lhs.id].kind is .Unary { .. } | .Await(_)
+    parse_binary_rhs(mut p, lhs, start, min_prec, is_lhs_unary)
+}
+
+priv fn parse_binary_rhs(mut p: Parser, lhs_init: ExprId, start: u64, min_prec: u64, lhs_was_unary: bool) -> ExprId {
+    let lhs = lhs_init
+    let first_is_unary = lhs_was_unary
+    let saw_nullish = false
+    let saw_and_or = false
+
+    while true {
+        let kind = p.tok.kind
+        let prec = binary_prec(kind, p.ctx.in_allowed, p_is_ts(p), p.tok.has_newline_before)
+        if prec == 0 || prec < min_prec {
+            break
+        }
+
+        // ES2016: unary operator cannot directly precede `**` without parentheses
+        if kind is .Star2 && first_is_unary {
+            p_error(
+                mut p,
+                "unary operator used immediately before exponentiation '**' requires parentheses",
+                p.tok.span,
+            )
+        }
+
+        // ES2020: forbid unparenthesized mixing of `??` with `&&` or `||`
+        if kind is .Question2 {
+            if saw_and_or {
+                p_error(mut p, "cannot mix '??' with '&&' or '||' without parentheses", p.tok.span)
+            }
+            saw_nullish = true
+        } else if kind is .Amp2 | .Pipe2 {
+            if saw_nullish {
+                p_error(mut p, "cannot mix '??' with '&&' or '||' without parentheses", p.tok.span)
+            }
+            saw_and_or = true
+        }
+
+        // TypeScript `expr as Type` / `expr satisfies Type`
+        if kind is .As {
+            p_advance(mut p)
+            let t = parse_ts_type(mut p)
+            lhs = p.arena.alloc_expr(.TsAs { expr: lhs, type_ann: t }, p_end_span(p, start))
+            first_is_unary = false
+            continue
+        }
+        if kind is .Satisfies {
+            p_advance(mut p)
+            let t = parse_ts_type(mut p)
+            lhs = p.arena.alloc_expr(.TsSatisfies { expr: lhs, type_ann: t }, p_end_span(p, start))
+            first_is_unary = false
+            continue
+        }
+
+        let op_span = p.tok.span
+        p_advance(mut p)
+        // `**` is right-associative; all other binary/logical operators are left-associative
+        let next_min = if kind is .Star2 { prec } else { prec + 1 }
+        let rhs = parse_binary_expr(mut p, next_min)
+
+        // Also check unparenthesized `a ?? (b && c)` where rhs parsed as logical at higher prec
+        if kind is .Question2 {
+            if p.arena.exprs[rhs.id].kind is .Logical { op: .And | .Or, .. } {
+                p_error(mut p, "cannot mix '??' with '&&' or '||' without parentheses", op_span)
+            }
+        }
+
+        let sp = p_end_span(p, start)
+        if kind is .Amp2 | .Pipe2 | .Question2 {
+            let lop: LogicalOp = match kind {
+                .Amp2 => .And,
+                .Pipe2 => .Or,
+                _ => .NullishCoalescing,
+            }
+            lhs = p.arena.alloc_expr(.Logical { op: lop, left: lhs, right: rhs }, sp)
+        } else {
+            let bop = token_to_binary_op(kind)
+            lhs = p.arena.alloc_expr(.Binary { op: bop, left: lhs, right: rhs }, sp)
+        }
+        first_is_unary = false
+    }
+    lhs
+}
+
+// ---------------------------------------------------------------------------
+// Unary & Update Expressions
+// ---------------------------------------------------------------------------
+
+priv fn parse_unary_expr(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    match p.tok.kind {
+        .Minus => {
+            p_advance(mut p)
+            let arg = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.Unary { op: .Minus, arg }, p_end_span(p, start))
+        },
+        .Plus => {
+            p_advance(mut p)
+            let arg = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.Unary { op: .Plus, arg }, p_end_span(p, start))
+        },
+        .Bang => {
+            p_advance(mut p)
+            let arg = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.Unary { op: .LogicalNot, arg }, p_end_span(p, start))
+        },
+        .Tilde => {
+            p_advance(mut p)
+            let arg = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.Unary { op: .BitwiseNot, arg }, p_end_span(p, start))
+        },
+        .Typeof => {
+            p_advance(mut p)
+            let arg = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.Unary { op: .Typeof, arg }, p_end_span(p, start))
+        },
+        .Void => {
+            p_advance(mut p)
+            let arg = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.Unary { op: .Void, arg }, p_end_span(p, start))
+        },
+        .Delete => {
+            p_advance(mut p)
+            let arg = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.Unary { op: .Delete, arg }, p_end_span(p, start))
+        },
+        .Plus2 => {
+            p_advance(mut p)
+            let arg = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.Update { op: .Increment, arg, prefix: true }, p_end_span(p, start))
+        },
+        .Minus2 => {
+            p_advance(mut p)
+            let arg = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.Update { op: .Decrement, arg, prefix: true }, p_end_span(p, start))
+        },
+        .Await if p.ctx.in_await => {
+            p_advance(mut p)
+            let arg = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.Await(arg), p_end_span(p, start))
+        },
+        .LAngle if p_is_ts(p) && !p_is_jsx(p) => {
+            // TypeScript angle-bracket type assertion `<T>expr` (only in `.ts`, not `.tsx`)
+            let open = p.tok.span
+            p_advance(mut p)
+            let type_ann = parse_ts_type(mut p)
+            p_re_lex_right_angle(mut p)
+            let _ = p_expect_closing(mut p, .RAngle, open)
+            let expr = parse_unary_expr(mut p)
+            p.arena.alloc_expr(.TsTypeAssertion { type_ann, expr }, p_end_span(p, start))
+        },
+        _ => parse_update_expr(mut p),
+    }
+}
+
+priv fn parse_update_expr(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    let lhs = parse_lhs_expr(mut p)
+    // Restricted production: no LineTerminator before postfix `++` / `--`
+    if !p.tok.has_newline_before {
+        if p_eat(mut p, .Plus2) {
+            return p.arena.alloc_expr(
+                .Update { op: .Increment, arg: lhs, prefix: false },
+                p_end_span(p, start),
+            )
+        }
+        if p_eat(mut p, .Minus2) {
+            return p.arena.alloc_expr(
+                .Update { op: .Decrement, arg: lhs, prefix: false },
+                p_end_span(p, start),
+            )
+        }
+    }
+    lhs
+}
+
+// ---------------------------------------------------------------------------
+// Left-Hand-Side, Call, New, Member, Optional Chain & Postfix TS Expressions
+// ---------------------------------------------------------------------------
+
+priv fn parse_lhs_expr(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    let base = if p_at(p, .New) {
+        parse_new_expr(mut p)
+    } else if p_at(p, .Import) {
+        parse_import_expr(mut p)
+    } else {
+        parse_primary_expr(mut p)
+    }
+    parse_postfix_chain(mut p, base, start)
+}
+
+priv fn parse_new_expr(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    p_advance(mut p) // `new`
+    // `new.target`
+    if p_eat(mut p, .Dot) {
+        let prop = p_parse_ident_name(mut p)
+        if prop.name != "target" {
+            p_error(mut p, "only 'new.target' meta property is valid", prop.span)
+        }
+        return p.arena.alloc_expr(.MetaProp { meta: "new", property: move prop.name }, p_end_span(p, start))
+    }
+    let callee = parse_member_only(mut p)
+    // Optional TS type arguments on `new Foo<T>(args)`
+    let type_args: Option<Vec<TypeId>> = if p_is_ts(p) && (p_at(p, .LAngle) || p_at(p, .ShiftLeft)) {
+        try_parse_call_type_args(mut p, true)
+    } else {
+        .None
+    }
+    let args: Vec<CallArg> = if p_at(p, .LParen) {
+        parse_call_args(mut p)
+    } else {
+        []
+    }
+    p.arena.alloc_expr(.New { callee, type_args: move type_args, args: move args }, p_end_span(p, start))
+}
+
+/// Member-expression parser for `new` callee (does NOT consume `(` arguments, which belong to `new`).
+priv fn parse_member_only(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    let cur = if p_at(p, .New) {
+        parse_new_expr(mut p)
+    } else if p_at(p, .Import) {
+        parse_import_expr(mut p)
+    } else {
+        parse_primary_expr(mut p)
+    }
+    while true {
+        if p_eat(mut p, .Dot) {
+            if p_at(p, .PrivateIdent) {
+                let pname = p.cur_str.clone()
+                let psp = p.tok.span
+                p_advance(mut p)
+                cur = p.arena.alloc_expr(
+                    .Member { object: cur, property: .Private(Ident { name: move pname, span: psp }), optional: false },
+                    p_end_span(p, start),
+                )
+            } else {
+                let id = p_parse_ident_name(mut p)
+                cur = p.arena.alloc_expr(
+                    .Member { object: cur, property: .Ident(move id), optional: false },
+                    p_end_span(p, start),
+                )
+            }
+        } else if p_at(p, .LBrack) {
+            let open = p.tok.span
+            p_advance(mut p)
+            let saved_in = p.ctx.in_allowed
+            p.ctx.in_allowed = true
+            let idx = parse_expr(mut p)
+            p.ctx.in_allowed = saved_in
+            let _ = p_expect_closing(mut p, .RBrack, open)
+            cur = p.arena.alloc_expr(
+                .Member { object: cur, property: .Computed(idx), optional: false },
+                p_end_span(p, start),
+            )
+        } else if p_at(p, .NoSubstitutionTemplate) || p_at(p, .TemplateHead) {
+            let quasi = parse_template_literal(mut p, true)
+            cur = p.arena.alloc_expr(
+                .TaggedTemplate { tag: cur, type_args: .None, quasi },
+                p_end_span(p, start),
+            )
+        } else if p_is_ts(p) && p_at(p, .Bang) && !p.tok.has_newline_before {
+            p_advance(mut p)
+            cur = p.arena.alloc_expr(.TsNonNull(cur), p_end_span(p, start))
+        } else {
+            break
+        }
+    }
+    cur
+}
+
+priv fn parse_import_expr(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    p_advance(mut p) // `import`
+    if p_eat(mut p, .Dot) {
+        let prop = p_parse_ident_name(mut p)
+        return p.arena.alloc_expr(.MetaProp { meta: "import", property: move prop.name }, p_end_span(p, start))
+    }
+    let open = p.tok.span
+    let _ = p_expect(mut p, .LParen)
+    let saved_in = p.ctx.in_allowed
+    p.ctx.in_allowed = true
+    let source = parse_assignment_expr(mut p)
+    let options: Option<ExprId> = if p_eat(mut p, .Comma) {
+        if !p_at(p, .RParen) {
+            let opt = parse_assignment_expr(mut p)
+            let _ = p_eat(mut p, .Comma)
+            .Some(opt)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    p.ctx.in_allowed = saved_in
+    let _ = p_expect_closing(mut p, .RParen, open)
+    p.arena.alloc_expr(.ImportExpr { source, options }, p_end_span(p, start))
+}
+
+priv fn parse_postfix_chain(mut p: Parser, base: ExprId, start: u64) -> ExprId {
+    let cur = base
+    let has_optional = false
+
+    while true {
+        if p_eat(mut p, .Dot) {
+            if p_at(p, .PrivateIdent) {
+                let pname = p.cur_str.clone()
+                let psp = p.tok.span
+                p_advance(mut p)
+                cur = p.arena.alloc_expr(
+                    .Member { object: cur, property: .Private(Ident { name: move pname, span: psp }), optional: false },
+                    p_end_span(p, start),
+                )
+            } else {
+                let id = p_parse_ident_name(mut p)
+                cur = p.arena.alloc_expr(
+                    .Member { object: cur, property: .Ident(move id), optional: false },
+                    p_end_span(p, start),
+                )
+            }
+        } else if p_eat(mut p, .QuestionDot) {
+            has_optional = true
+            if p_at(p, .LBrack) {
+                let open = p.tok.span
+                p_advance(mut p)
+                let saved_in = p.ctx.in_allowed
+                p.ctx.in_allowed = true
+                let idx = parse_expr(mut p)
+                p.ctx.in_allowed = saved_in
+                let _ = p_expect_closing(mut p, .RBrack, open)
+                cur = p.arena.alloc_expr(
+                    .Member { object: cur, property: .Computed(idx), optional: true },
+                    p_end_span(p, start),
+                )
+            } else if p_at(p, .LParen) {
+                let args = parse_call_args(mut p)
+                cur = p.arena.alloc_expr(
+                    .Call { callee: cur, type_args: .None, args: move args, optional: true },
+                    p_end_span(p, start),
+                )
+            } else if p_is_ts(p) && (p_at(p, .LAngle) || p_at(p, .ShiftLeft)) {
+                let targs = parse_ts_type_arguments(mut p)
+                if p_at(p, .LParen) {
+                    let args = parse_call_args(mut p)
+                    cur = p.arena.alloc_expr(
+                        .Call { callee: cur, type_args: .Some(move targs), args: move args, optional: true },
+                        p_end_span(p, start),
+                    )
+                } else {
+                    cur = p.arena.alloc_expr(
+                        .TsInstantiation { expr: cur, type_args: move targs },
+                        p_end_span(p, start),
+                    )
+                }
+            } else if p_at(p, .PrivateIdent) {
+                let pname = p.cur_str.clone()
+                let psp = p.tok.span
+                p_advance(mut p)
+                cur = p.arena.alloc_expr(
+                    .Member { object: cur, property: .Private(Ident { name: move pname, span: psp }), optional: true },
+                    p_end_span(p, start),
+                )
+            } else {
+                let id = p_parse_ident_name(mut p)
+                cur = p.arena.alloc_expr(
+                    .Member { object: cur, property: .Ident(move id), optional: true },
+                    p_end_span(p, start),
+                )
+            }
+        } else if p_at(p, .LBrack) {
+            let open = p.tok.span
+            p_advance(mut p)
+            let saved_in = p.ctx.in_allowed
+            p.ctx.in_allowed = true
+            let idx = parse_expr(mut p)
+            p.ctx.in_allowed = saved_in
+            let _ = p_expect_closing(mut p, .RBrack, open)
+            cur = p.arena.alloc_expr(
+                .Member { object: cur, property: .Computed(idx), optional: false },
+                p_end_span(p, start),
+            )
+        } else if p_at(p, .LParen) {
+            let args = parse_call_args(mut p)
+            cur = p.arena.alloc_expr(
+                .Call { callee: cur, type_args: .None, args: move args, optional: false },
+                p_end_span(p, start),
+            )
+        } else if p_at(p, .NoSubstitutionTemplate) || p_at(p, .TemplateHead) {
+            if has_optional {
+                p_error(mut p, "tagged template expressions are not permitted in an optional chain", p.tok.span)
+            }
+            let quasi = parse_template_literal(mut p, true)
+            cur = p.arena.alloc_expr(
+                .TaggedTemplate { tag: cur, type_args: .None, quasi },
+                p_end_span(p, start),
+            )
+        } else if p_is_ts(p) && p_at(p, .Bang) && !p.tok.has_newline_before {
+            p_advance(mut p)
+            cur = p.arena.alloc_expr(.TsNonNull(cur), p_end_span(p, start))
+        } else if p_is_ts(p) && (p_at(p, .LAngle) || p_at(p, .ShiftLeft)) {
+            let targs_opt = try_parse_call_type_args(mut p, false)
+            if targs_opt is .Some(targs) {
+                if p_at(p, .LParen) {
+                    let args = parse_call_args(mut p)
+                    cur = p.arena.alloc_expr(
+                        .Call { callee: cur, type_args: .Some(move targs), args: move args, optional: false },
+                        p_end_span(p, start),
+                    )
+                } else if p_at(p, .NoSubstitutionTemplate) || p_at(p, .TemplateHead) {
+                    let quasi = parse_template_literal(mut p, true)
+                    cur = p.arena.alloc_expr(
+                        .TaggedTemplate { tag: cur, type_args: .Some(move targs), quasi },
+                        p_end_span(p, start),
+                    )
+                } else {
+                    cur = p.arena.alloc_expr(
+                        .TsInstantiation { expr: cur, type_args: move targs },
+                        p_end_span(p, start),
+                    )
+                }
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+
+    if has_optional {
+        return p.arena.alloc_expr(.Chain(cur), p_end_span(p, start))
+    }
+    cur
+}
+
+/// Speculatively parse `<TypeArgs>` after an expression (call, tagged template, or instantiation).
+priv fn try_parse_call_type_args(mut p: Parser, in_new: bool) -> Option<Vec<TypeId>> {
+    let cp = p_checkpoint(p)
+    let args = parse_ts_type_arguments(mut p)
+    if p.errors.len() != cp.errors_len || args.len() == 0 {
+        p_rewind(mut p, cp)
+        return .None
+    }
+    let next = p.tok.kind
+    if next is .LParen | .NoSubstitutionTemplate | .TemplateHead {
+        return .Some(move args)
+    }
+    // Instantiation expression `fn<number>;` / `const f = fn<T>` / `fn<T>?.()`
+    if !in_new
+        && (next is .Semicolon | .Comma | .RParen | .RBrack | .RBrace | .Colon | .Question | .Eof
+            | .Dot | .QuestionDot | .Eq2 | .Neq | .Eq3 | .Neq2 | .Amp2 | .Pipe2 | .Question2
+            | .As | .Satisfies || p.tok.has_newline_before)
+    {
+        return .Some(move args)
+    }
+    p_rewind(mut p, cp)
+    .None
+}
+
+priv fn parse_call_args(mut p: Parser) -> Vec<CallArg> {
+    let open = p.tok.span
+    let _ = p_expect(mut p, .LParen)
+    let saved_in = p.ctx.in_allowed
+    p.ctx.in_allowed = true
+    let args: Vec<CallArg> = []
+    while !p_at(p, .RParen) && !p_at(p, .Eof) {
+        if p_eat(mut p, .Dot3) {
+            args.push(.Spread(parse_assignment_expr(mut p)))
+        } else {
+            args.push(.Expr(parse_assignment_expr(mut p)))
+        }
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    p.ctx.in_allowed = saved_in
+    let _ = p_expect_closing(mut p, .RParen, open)
+    args
+}
+
+// ---------------------------------------------------------------------------
+// Primary Expressions (Literals, Regex, Templates, Arrays, Objects, Func, Class)
+// ---------------------------------------------------------------------------
+
+priv fn parse_primary_expr(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    let sp = p.tok.span
+    match p.tok.kind {
+        .This => { p_advance(mut p); p.arena.alloc_expr(.This, sp) },
+        .Super => { p_advance(mut p); p.arena.alloc_expr(.Super, sp) },
+        .Null => { p_advance(mut p); p.arena.alloc_expr(.NullLit, sp) },
+        .True => { p_advance(mut p); p.arena.alloc_expr(.BoolLit(true), sp) },
+        .False => { p_advance(mut p); p.arena.alloc_expr(.BoolLit(false), sp) },
+        .Number => {
+            let raw = p.cur_str.clone()
+            let val = p.cur_num
+            p_advance(mut p)
+            p.arena.alloc_expr(.NumLit { raw: move raw, value: val }, sp)
+        },
+        .BigInt => {
+            let raw = p.cur_str.clone()
+            p_advance(mut p)
+            p.arena.alloc_expr(.BigIntLit(move raw), sp)
+        },
+        .Str => {
+            let val = p.cur_str.clone()
+            let raw = p.cur_extra.clone()
+            p_advance(mut p)
+            p.arena.alloc_expr(.StrLit { value: move val, raw: move raw }, sp)
+        },
+        .Slash | .SlashEq => {
+            // Contextual regex re-lexing: `/` or `/=` in expression position starts a RegExp!
+            p_re_lex_regex(mut p)
+            let pat = p.cur_str.clone()
+            let flags = p.cur_extra.clone()
+            let rsp = p.tok.span
+            p_advance(mut p)
+            p.arena.alloc_expr(.RegExpLit { pattern: move pat, flags: move flags }, rsp)
+        },
+        .NoSubstitutionTemplate | .TemplateHead => parse_template_literal(mut p, false),
+        .LBrack => parse_array_literal(mut p),
+        .LBrace => parse_object_literal(mut p),
+        .LParen => {
+            p_advance(mut p)
+            let saved_in = p.ctx.in_allowed
+            p.ctx.in_allowed = true
+            let inner = parse_expr(mut p)
+            p.ctx.in_allowed = saved_in
+            let _ = p_expect_closing(mut p, .RParen, sp)
+            p.arena.alloc_expr(.Paren(inner), p_end_span(p, start))
+        },
+        .Function => {
+            let data = parse_function_data(mut p, start, false, false, false)
+            p.arena.alloc_expr(.FuncExpr(move data), p_end_span(p, start))
+        },
+        .Async => {
+            let next = p_peek_token(mut p)
+            if !p.tok.escaped && next.kind is .Function && !next.has_newline_before {
+                p_advance(mut p)
+                let data = parse_function_data(mut p, start, true, false, false)
+                p.arena.alloc_expr(.FuncExpr(move data), p_end_span(p, start))
+            } else {
+                let name = p_cur_text(p)
+                p_advance(mut p)
+                p.arena.alloc_expr(.Ident(move name), sp)
+            }
+        },
+        .Class => {
+            let data = parse_class_data(mut p, start, [], false, false, false)
+            p.arena.alloc_expr(.ClassExpr(move data), p_end_span(p, start))
+        },
+        .At => {
+            let decs = parse_decorators(mut p)
+            let data = parse_class_data(mut p, start, move decs, false, false, false)
+            p.arena.alloc_expr(.ClassExpr(move data), p_end_span(p, start))
+        },
+        .LAngle if p_is_jsx(p) => parse_jsx_element_or_fragment(mut p, false),
+        .PrivateIdent => {
+            // ES2022 `#priv in obj` ergonomic brand check!
+            let name = p.cur_str.clone()
+            p_advance(mut p)
+            p.arena.alloc_expr(.Ident("#$name"), sp)
+        },
+        _ => {
+            if is_ident_ref_kind(p.tok.kind, p.ctx.in_yield, p.ctx.in_await) {
+                let name = p_cur_text(p)
+                p_advance(mut p)
+                p.arena.alloc_expr(.Ident(move name), sp)
+            } else {
+                let got = p.tok.kind.label()
+                p_error(mut p, "expected expression, found '$got'", sp)
+                p.arena.alloc_expr(.Error, sp)
+            }
+        },
+    }
+}
+
+priv fn parse_template_literal(mut p: Parser, is_tagged: bool) -> ExprId {
+    let start = p_start(p)
+    if p_at(p, .NoSubstitutionTemplate) {
+        let raw = p.cur_extra.clone()
+        let cooked_ok = p.cur_cooked_ok
+        let cooked: Option<str> = if cooked_ok { .Some(p.cur_str.clone()) } else { .None }
+        let sp = p.tok.span
+        if !cooked_ok && !is_tagged {
+            p_error(mut p, "invalid escape sequence in untagged template literal", sp)
+        }
+        p_advance(mut p)
+        let quasis: Vec<TemplateElem> = [TemplateElem { raw: move raw, cooked: move cooked, tail: true, span: sp }]
+        return p.arena.alloc_expr(.TemplateLit { quasis: move quasis, expressions: [] }, sp)
+    }
+
+    let quasis: Vec<TemplateElem> = []
+    let expressions: Vec<ExprId> = []
+    let raw0 = p.cur_extra.clone()
+    let cooked0_ok = p.cur_cooked_ok
+    let cooked0: Option<str> = if cooked0_ok { .Some(p.cur_str.clone()) } else { .None }
+    let sp0 = p.tok.span
+    if !cooked0_ok && !is_tagged {
+        p_error(mut p, "invalid escape sequence in untagged template literal", sp0)
+    }
+    p_advance(mut p)
+    quasis.push(TemplateElem { raw: move raw0, cooked: move cooked0, tail: false, span: sp0 })
+
+    while !p_at(p, .Eof) {
+        let saved_in = p.ctx.in_allowed
+        p.ctx.in_allowed = true
+        let expr = parse_expr(mut p)
+        p.ctx.in_allowed = saved_in
+        expressions.push(expr)
+
+        if !p_at(p, .RBrace) {
+            p_error(mut p, "expected '}' to close template literal expression", p.tok.span)
+            break
+        }
+        p_re_lex_template_tail(mut p)
+        let is_tail = p_at(p, .TemplateTail)
+        let raw = p.cur_extra.clone()
+        let cooked_ok = p.cur_cooked_ok
+        let cooked: Option<str> = if cooked_ok { .Some(p.cur_str.clone()) } else { .None }
+        let qsp = p.tok.span
+        if !cooked_ok && !is_tagged {
+            p_error(mut p, "invalid escape sequence in untagged template literal", qsp)
+        }
+        p_advance(mut p)
+        quasis.push(TemplateElem { raw: move raw, cooked: move cooked, tail: is_tail, span: qsp })
+        if is_tail {
+            break
+        }
+    }
+
+    p.arena.alloc_expr(
+        .TemplateLit { quasis: move quasis, expressions: move expressions },
+        p_end_span(p, start),
+    )
+}
+
+priv fn parse_array_literal(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    let open = p.tok.span
+    p_advance(mut p) // `[`
+    let saved_in = p.ctx.in_allowed
+    p.ctx.in_allowed = true
+    let elems: Vec<Option<ArrayElem>> = []
+    while !p_at(p, .RBrack) && !p_at(p, .Eof) {
+        if p_eat(mut p, .Comma) {
+            // Elision `[1, , 3]`
+            elems.push(.None)
+            continue
+        }
+        if p_eat(mut p, .Dot3) {
+            let expr = parse_assignment_expr(mut p)
+            elems.push(.Some(.Spread(expr)))
+        } else {
+            let expr = parse_assignment_expr(mut p)
+            elems.push(.Some(.Expr(expr)))
+        }
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    p.ctx.in_allowed = saved_in
+    let _ = p_expect_closing(mut p, .RBrack, open)
+    p.arena.alloc_expr(.ArrayLit(move elems), p_end_span(p, start))
+}
+
+priv fn parse_object_literal(mut p: Parser) -> ExprId {
+    let start = p_start(p)
+    let open = p.tok.span
+    p_advance(mut p) // `{`
+    let saved_in = p.ctx.in_allowed
+    p.ctx.in_allowed = true
+    let props: Vec<ObjPropId> = []
+    while !p_at(p, .RBrace) && !p_at(p, .Eof) {
+        let pstart = p_start(p)
+        if p_eat(mut p, .Dot3) {
+            let expr = parse_assignment_expr(mut p)
+            props.push(p.arena.alloc_obj_prop(.Spread(expr), p_end_span(p, pstart)))
+        } else {
+            props.push(parse_object_property(mut p))
+        }
+        if !p_eat(mut p, .Comma) {
+            break
+        }
+    }
+    p.ctx.in_allowed = saved_in
+    let _ = p_expect_closing(mut p, .RBrace, open)
+    p.arena.alloc_expr(.ObjectLit(move props), p_end_span(p, start))
+}
+
+priv fn parse_object_property(mut p: Parser) -> ObjPropId {
+    let start = p_start(p)
+    let is_async = false
+    let is_generator = false
+    let method_kind: MethodKind = .Method
+
+    // Check `async` method/generator: `{ async foo() {}, async *gen() {} }`
+    if p_at(p, .Async) && !p.tok.escaped {
+        let next = p_peek_token(mut p)
+        if !next.has_newline_before && !(next.kind is .Colon | .Comma | .RBrace | .LParen | .Eq | .LAngle) {
+            is_async = true
+            p_advance(mut p)
+        }
+    }
+
+    // Check generator method `*foo()`
+    if p_eat(mut p, .Star) {
+        is_generator = true
+    }
+
+    // Check `get` / `set` accessor method
+    if !is_async && !is_generator && (p_at(p, .Get) || p_at(p, .Set)) {
+        let nk = p_peek_kind(mut p)
+        if !(nk is .Colon | .Comma | .RBrace | .LParen | .Eq | .LAngle) {
+            method_kind = if p_at(p, .Get) { .Get } else { .Set }
+            p_advance(mut p)
+        }
+    }
+
+    let key = p_parse_prop_key(mut p)
+
+    // Method shorthand: `{ foo<T>(a) { ... } }`
+    if p_at(p, .LParen) || (p_is_ts(p) && p_at(p, .LAngle)) || is_async || is_generator || !(method_kind is .Method) {
+        let fdata = parse_method_func_data(mut p, start, is_async, is_generator, false)
+        let fexpr = p.arena.alloc_expr(.FuncExpr(move fdata), p_end_span(p, start))
+        return p.arena.alloc_obj_prop(
+            .Property {
+                key: move key,
+                value: fexpr,
+                shorthand: false,
+                method: method_kind is .Method,
+                method_kind,
+            },
+            p_end_span(p, start),
+        )
+    }
+
+    // Key-value property: `{ key: value }`
+    if p_eat(mut p, .Colon) {
+        let val = parse_assignment_expr(mut p)
+        return p.arena.alloc_obj_prop(
+            .Property {
+                key: move key,
+                value: val,
+                shorthand: false,
+                method: false,
+                method_kind: .Method,
+            },
+            p_end_span(p, start),
+        )
+    }
+
+    // Shorthand property `{ a }` or cover-initialized `{ a = 1 }` (for destructuring assignment)
+    let id_expr = match key {
+        .Ident(id) => p.arena.alloc_expr(.Ident(id.name.clone()), id.span),
+        _ => {
+            p_error(mut p, "expected ':' after property key", p.tok.span)
+            p.arena.alloc_expr(.Error, p.tok.span)
+        },
+    }
+    let val = if p_eat(mut p, .Eq) {
+        let def = parse_assignment_expr(mut p)
+        let pat = expr_to_assign_pat(mut p, id_expr)
+        p.arena.alloc_expr(.Assign { op: .Assign, left: pat, right: def }, p_end_span(p, start))
+    } else {
+        id_expr
+    }
+    p.arena.alloc_obj_prop(
+        .Property {
+            key: move key,
+            value: val,
+            shorthand: true,
+            method: false,
+            method_kind: .Method,
+        },
+        p_end_span(p, start),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Cover Conversion: Expression -> Assignment Target Pattern
+// ---------------------------------------------------------------------------
+
+/// Convert a parsed LHS expression into an assignment `PatId` (supporting destructuring
+/// assignments like `[a, b = 1, ...c] = x` and `({ a, b: c } = y)`).
+priv fn expr_to_assign_pat(mut p: Parser, expr_id: ExprId) -> PatId {
+    let sp = p.arena.exprs[expr_id.id].span
+    let kind_copy = p.arena.exprs[expr_id.id].kind.clone()
+    match kind_copy {
+        .Ident(name) => p.arena.alloc_pat(.Ident { name: name.clone(), type_ann: .None, optional: false }, sp),
+        .Paren(inner) => expr_to_assign_pat(mut p, inner),
+        .Member { .. } | .TsAs { .. } | .TsSatisfies { .. } | .TsNonNull(_) | .TsTypeAssertion { .. } => {
+            p.arena.alloc_pat(.Expr(expr_id), sp)
+        },
+        .ArrayLit(elems) => {
+            let pat_elems: Vec<Option<PatId>> = []
+            for el_opt in elems {
+                match el_opt {
+                    .None => pat_elems.push(.None),
+                    .Some(.Expr(eid)) => pat_elems.push(.Some(expr_to_assign_pat(mut p, eid))),
+                    .Some(.Spread(eid)) => {
+                        let inner = expr_to_assign_pat(mut p, eid)
+                        let esp = p.arena.exprs[eid.id].span
+                        pat_elems.push(.Some(p.arena.alloc_pat(.Rest { arg: inner, type_ann: .None }, esp)))
+                    },
+                }
+            }
+            p.arena.alloc_pat(.Array { elements: move pat_elems, type_ann: .None, optional: false }, sp)
+        },
+        .ObjectLit(prop_ids) => {
+            let pat_props: Vec<ObjPatProp> = []
+            for pid in prop_ids {
+                let prop = p.arena.obj_props[pid.id].clone()
+                let psp = prop.span
+                match prop.kind {
+                    .Spread(eid) => {
+                        let inner = expr_to_assign_pat(mut p, eid)
+                        pat_props.push(.Rest { arg: inner, span: psp })
+                    },
+                    .Property { key, value, shorthand, .. } => {
+                        let vpat = expr_to_assign_pat(mut p, value)
+                        pat_props.push(.KeyValue { key: key.clone(), value: vpat, shorthand, span: psp })
+                    },
+                }
+            }
+            p.arena.alloc_pat(.Object { props: move pat_props, type_ann: .None, optional: false }, sp)
+        },
+        .Assign { op: .Assign, left, right } => {
+            p.arena.alloc_pat(.Assign { left, right }, sp)
+        },
+        .Error => p.arena.alloc_pat(.Error, sp),
+        _ => {
+            p_error(mut p, "invalid left-hand side in assignment expression", sp)
+            p.arena.alloc_pat(.Expr(expr_id), sp)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operator Mapping Helpers
+// ---------------------------------------------------------------------------
+
+priv fn token_to_binary_op(kind: TokenKind) -> BinaryOp {
+    match kind {
+        .Eq2 => .Eq2,
+        .Neq => .Neq,
+        .Eq3 => .Eq3,
+        .Neq2 => .Neq2,
+        .LAngle => .Lt,
+        .LtEq => .LtEq,
+        .RAngle => .Gt,
+        .GtEq => .GtEq,
+        .ShiftLeft => .ShiftLeft,
+        .ShiftRight => .ShiftRight,
+        .ShiftRight3 => .ShiftRight3,
+        .Plus => .Add,
+        .Minus => .Sub,
+        .Star => .Mul,
+        .Slash => .Div,
+        .Percent => .Mod,
+        .Star2 => .Exp,
+        .Pipe => .BitOr,
+        .Caret => .BitXor,
+        .Amp => .BitAnd,
+        .In => .In,
+        _ => .Instanceof,
+    }
+}
+
+priv fn token_to_assign_op(kind: TokenKind) -> AssignOp {
+    match kind {
+        .Eq => .Assign,
+        .PlusEq => .AddAssign,
+        .MinusEq => .SubAssign,
+        .StarEq => .MulAssign,
+        .SlashEq => .DivAssign,
+        .PercentEq => .ModAssign,
+        .Star2Eq => .ExpAssign,
+        .ShiftLeftEq => .ShiftLeftAssign,
+        .ShiftRightEq => .ShiftRightAssign,
+        .ShiftRight3Eq => .ShiftRight3Assign,
+        .PipeEq => .BitOrAssign,
+        .CaretEq => .BitXorAssign,
+        .AmpEq => .BitAndAssign,
+        .Amp2Eq => .AndAssign,
+        .Pipe2Eq => .OrAssign,
+        _ => .NullishAssign,
+    }
+}

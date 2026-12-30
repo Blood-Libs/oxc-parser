@@ -1,0 +1,1405 @@
+/// Typed arena AST covering ECMAScript 2024, TypeScript, and JSX/TSX.
+/// All tree nodes are stored in flat arena vectors addressed by `Copy` typed IDs.
+namespace oxc_parser
+
+// ---------------------------------------------------------------------------
+// Typed Arena Node IDs
+// ---------------------------------------------------------------------------
+
+/// Index into `AstArena.exprs`.
+@derive(Copy, Eq, Show)
+pub struct ExprId {
+    pub id: u64
+}
+
+/// Index into `AstArena.stmts`.
+@derive(Copy, Eq, Show)
+pub struct StmtId {
+    pub id: u64
+}
+
+/// Index into `AstArena.pats`.
+@derive(Copy, Eq, Show)
+pub struct PatId {
+    pub id: u64
+}
+
+/// Index into `AstArena.types`.
+@derive(Copy, Eq, Show)
+pub struct TypeId {
+    pub id: u64
+}
+
+/// Index into `AstArena.params`.
+@derive(Copy, Eq, Show)
+pub struct ParamId {
+    pub id: u64
+}
+
+/// Index into `AstArena.type_params`.
+@derive(Copy, Eq, Show)
+pub struct TypeParamId {
+    pub id: u64
+}
+
+/// Index into `AstArena.obj_props`.
+@derive(Copy, Eq, Show)
+pub struct ObjPropId {
+    pub id: u64
+}
+
+/// Index into `AstArena.class_elems`.
+@derive(Copy, Eq, Show)
+pub struct ClassElemId {
+    pub id: u64
+}
+
+/// Index into `AstArena.ts_members`.
+@derive(Copy, Eq, Show)
+pub struct TsMemberId {
+    pub id: u64
+}
+
+/// Index into `AstArena.jsx_attrs`.
+@derive(Copy, Eq, Show)
+pub struct JsxAttrId {
+    pub id: u64
+}
+
+/// Index into `AstArena.jsx_children`.
+@derive(Copy, Eq, Show)
+pub struct JsxChildId {
+    pub id: u64
+}
+
+// ---------------------------------------------------------------------------
+// Shared Primitives & Operators
+// ---------------------------------------------------------------------------
+
+/// An identifier name with its exact source span.
+@derive(Eq, Show)
+pub struct Ident {
+    pub name: str
+    pub span: Span
+}
+
+/// Variable declaration kind (`var`, `let`, `const`, `using`, `await using`).
+@derive(Copy, Eq, Show)
+pub enum VarKind {
+    Var
+    Let
+    Const
+    Using
+    AwaitUsing
+}
+
+/// Keyword string for `VarKind`.
+pub fn VarKind.as_str(k: VarKind) -> str {
+    match k {
+        .Var => "var",
+        .Let => "let",
+        .Const => "const",
+        .Using => "using",
+        .AwaitUsing => "await using",
+    }
+}
+
+/// Whether an import/export declaration or specifier is runtime value or TypeScript type-only.
+@derive(Copy, Eq, Show)
+pub enum ImportExportKind {
+    Value
+    Type
+}
+
+/// TypeScript class member visibility modifier.
+@derive(Copy, Eq, Show)
+pub enum Accessibility {
+    Public
+    Private
+    Protected
+}
+
+/// Keyword string for `Accessibility`.
+pub fn Accessibility.as_str(a: Accessibility) -> str {
+    match a {
+        .Public => "public",
+        .Private => "private",
+        .Protected => "protected",
+    }
+}
+
+/// Unary prefix operators.
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Minus
+    Plus
+    LogicalNot
+    BitwiseNot
+    Typeof
+    Void
+    Delete
+}
+
+/// Source text for `UnaryOp`.
+pub fn UnaryOp.as_str(op: UnaryOp) -> str {
+    match op {
+        .Minus => "-",
+        .Plus => "+",
+        .LogicalNot => "!",
+        .BitwiseNot => "~",
+        .Typeof => "typeof",
+        .Void => "void",
+        .Delete => "delete",
+    }
+}
+
+/// Prefix/postfix increment and decrement operators.
+@derive(Copy, Eq, Show)
+pub enum UpdateOp {
+    Increment
+    Decrement
+}
+
+/// Source text for `UpdateOp`.
+pub fn UpdateOp.as_str(op: UpdateOp) -> str {
+    match op {
+        .Increment => "++",
+        .Decrement => "--",
+    }
+}
+
+/// Binary operators.
+@derive(Copy, Eq, Show)
+pub enum BinaryOp {
+    Eq2
+    Neq
+    Eq3
+    Neq2
+    Lt
+    LtEq
+    Gt
+    GtEq
+    ShiftLeft
+    ShiftRight
+    ShiftRight3
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Exp
+    BitOr
+    BitXor
+    BitAnd
+    In
+    Instanceof
+}
+
+/// Source text for `BinaryOp`.
+pub fn BinaryOp.as_str(op: BinaryOp) -> str {
+    match op {
+        .Eq2 => "==",
+        .Neq => "!=",
+        .Eq3 => "===",
+        .Neq2 => "!==",
+        .Lt => "<",
+        .LtEq => "<=",
+        .Gt => ">",
+        .GtEq => ">=",
+        .ShiftLeft => "<<",
+        .ShiftRight => ">>",
+        .ShiftRight3 => ">>>",
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        .Exp => "**",
+        .BitOr => "|",
+        .BitXor => "^",
+        .BitAnd => "&",
+        .In => "in",
+        .Instanceof => "instanceof",
+    }
+}
+
+/// Logical short-circuit operators.
+@derive(Copy, Eq, Show)
+pub enum LogicalOp {
+    And
+    Or
+    NullishCoalescing
+}
+
+/// Source text for `LogicalOp`.
+pub fn LogicalOp.as_str(op: LogicalOp) -> str {
+    match op {
+        .And => "&&",
+        .Or => "||",
+        .NullishCoalescing => "??",
+    }
+}
+
+/// Assignment operators.
+@derive(Copy, Eq, Show)
+pub enum AssignOp {
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+    ExpAssign
+    ShiftLeftAssign
+    ShiftRightAssign
+    ShiftRight3Assign
+    BitOrAssign
+    BitXorAssign
+    BitAndAssign
+    AndAssign
+    OrAssign
+    NullishAssign
+}
+
+/// Source text for `AssignOp`.
+pub fn AssignOp.as_str(op: AssignOp) -> str {
+    match op {
+        .Assign => "=",
+        .AddAssign => "+=",
+        .SubAssign => "-=",
+        .MulAssign => "*=",
+        .DivAssign => "/=",
+        .ModAssign => "%=",
+        .ExpAssign => "**=",
+        .ShiftLeftAssign => "<<=",
+        .ShiftRightAssign => ">>=",
+        .ShiftRight3Assign => ">>>=",
+        .BitOrAssign => "|=",
+        .BitXorAssign => "^=",
+        .BitAndAssign => "&=",
+        .AndAssign => "&&=",
+        .OrAssign => "||=",
+        .NullishAssign => "??=",
+    }
+}
+
+/// Object/class/TS method flavor.
+@derive(Copy, Eq, Show)
+pub enum MethodKind {
+    Method
+    Get
+    Set
+    Constructor
+}
+
+/// Property key used in objects, classes, destructuring, and TS members.
+@derive(Eq, Show)
+pub enum PropKey {
+    Ident(Ident)
+    PrivateIdent(Ident)
+    Str { value: str, raw: str, span: Span }
+    Num { raw: str, value: f64, span: Span }
+    Computed(ExprId)
+}
+
+/// Span of a `PropKey`.
+pub fn PropKey.span(k: PropKey, arena: AstArena) -> Span {
+    match k {
+        .Ident(id) => id.span,
+        .PrivateIdent(id) => id.span,
+        .Str { span, .. } => span,
+        .Num { span, .. } => span,
+        .Computed(eid) => arena.exprs[eid.id].span,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Program & Top-Level
+// ---------------------------------------------------------------------------
+
+/// Top-level directive prologue item (e.g., `"use strict"`).
+@derive(Eq, Show)
+pub struct Directive {
+    pub value: str
+    pub raw: str
+    pub span: Span
+}
+
+/// Root AST node for a parsed JS/TS/JSX program.
+@derive(Eq, Show)
+pub struct Program {
+    pub source_type: SourceType
+    pub hashbang: Option<str>
+    pub directives: Vec<Directive>
+    pub body: Vec<StmtId>
+    pub span: Span
+}
+
+// ---------------------------------------------------------------------------
+// Statements & Declarations
+// ---------------------------------------------------------------------------
+
+/// Single declarator in `var`/`let`/`const`.
+@derive(Copy, Eq, Show)
+pub struct VarDeclarator {
+    pub pat: PatId
+    pub definite: bool
+    pub init: Option<ExprId>
+    pub span: Span
+}
+
+/// Shared function data for `FunctionDeclaration`, `FunctionExpression`, and methods.
+@derive(Eq, Show)
+pub struct FuncData {
+    pub id: Option<Ident>
+    pub type_params: Option<Vec<TypeParamId>>
+    pub params: Vec<ParamId>
+    pub return_type: Option<TypeId>
+    pub body: Option<StmtId>
+    pub is_async: bool
+    pub is_generator: bool
+    pub declare: bool
+    pub span: Span
+}
+
+/// `implements Foo<T>` or `interface A extends B<T>` heritage entry.
+@derive(Eq, Show)
+pub struct TsHeritage {
+    pub expr: ExprId
+    pub type_args: Option<Vec<TypeId>>
+    pub span: Span
+}
+
+/// Shared class data for `ClassDeclaration` and `ClassExpression`.
+@derive(Eq, Show)
+pub struct ClassData {
+    pub id: Option<Ident>
+    pub type_params: Option<Vec<TypeParamId>>
+    pub super_class: Option<ExprId>
+    pub super_type_args: Option<Vec<TypeId>>
+    pub implements_list: Vec<TsHeritage>
+    pub body: Vec<ClassElemId>
+    pub decorators: Vec<ExprId>
+    pub is_abstract: bool
+    pub declare: bool
+    pub span: Span
+}
+
+/// `case expr: ...` or `default: ...` inside a `switch`.
+@derive(Eq, Show)
+pub struct SwitchCase {
+    pub cond: Option<ExprId>
+    pub consequent: Vec<StmtId>
+    pub span: Span
+}
+
+/// Initializer slot of a C-style `for (init; cond; update)`.
+@derive(Copy, Eq, Show)
+pub enum ForInit {
+    VarDecl(StmtId)
+    Expr(ExprId)
+}
+
+/// Left-hand side of `for (left in right)` or `for (left of right)`.
+@derive(Copy, Eq, Show)
+pub enum ForInOfLeft {
+    VarDecl(StmtId)
+    Pat(PatId)
+}
+
+/// `catch (param) { body }` handler of a `try` statement.
+@derive(Copy, Eq, Show)
+pub struct CatchClause {
+    pub param: Option<PatId>
+    pub body: StmtId
+    pub span: Span
+}
+
+/// Import attribute entry (`with { type: "json" }`).
+@derive(Eq, Show)
+pub struct ImportAttr {
+    pub key: str
+    pub value: str
+    pub span: Span
+}
+
+/// Individual specifier in an `import` declaration.
+@derive(Eq, Show)
+pub enum ImportSpec {
+    Default { local: Ident, span: Span }
+    Namespace { local: Ident, span: Span }
+    Named { imported: Ident, local: Ident, kind: ImportExportKind, span: Span }
+}
+
+/// Individual specifier in an `export { local as exported }` declaration.
+@derive(Eq, Show)
+pub struct ExportSpec {
+    pub local: Ident
+    pub exported: Ident
+    pub kind: ImportExportKind
+    pub span: Span
+}
+
+/// Payload of `export default ...`.
+@derive(Copy, Eq, Show)
+pub enum ExportDefaultKind {
+    Stmt(StmtId)
+    Expr(ExprId)
+}
+
+/// Single member of a TypeScript `enum`.
+@derive(Eq, Show)
+pub struct TsEnumMember {
+    pub name: str
+    pub name_is_str: bool
+    pub init: Option<ExprId>
+    pub span: Span
+}
+
+/// Name of a TypeScript `namespace` / `module` declaration.
+@derive(Eq, Show)
+pub enum TsModuleName {
+    Ident(Ident)
+    Str { value: str, raw: str, span: Span }
+}
+
+/// Kind of TypeScript module block (`namespace`, `module`, or `global`).
+@derive(Copy, Eq, Show)
+pub enum TsModuleKind {
+    Namespace
+    Module
+    Global
+}
+
+/// Body of a TypeScript `namespace` / `module` declaration.
+@derive(Eq, Show)
+pub enum TsModuleBody {
+    Block(Vec<StmtId>)
+    Nested(StmtId)
+}
+
+/// Right-hand side of `import X = ...`.
+@derive(Eq, Show)
+pub enum TsModuleRef {
+    EntityName(TsEntityName)
+    ExternalRequire { source: str, span: Span }
+}
+
+/// Arena-allocated statement node.
+@derive(Eq, Show)
+pub struct Stmt {
+    pub kind: StmtKind
+    pub span: Span
+}
+
+/// Discriminant for all JS, TS, and module statements.
+@derive(Eq, Show)
+pub enum StmtKind {
+    Empty
+    Expr(ExprId)
+    Block(Vec<StmtId>)
+    VarDecl {
+        kind: VarKind
+        decls: Vec<VarDeclarator>
+        declare: bool
+    }
+    FuncDecl(FuncData)
+    ClassDecl(ClassData)
+    If {
+        cond: ExprId
+        consequent: StmtId
+        alternate: Option<StmtId>
+    }
+    Switch {
+        discriminant: ExprId
+        cases: Vec<SwitchCase>
+    }
+    While {
+        cond: ExprId
+        body: StmtId
+    }
+    DoWhile {
+        body: StmtId
+        cond: ExprId
+    }
+    For {
+        init: Option<ForInit>
+        cond: Option<ExprId>
+        update: Option<ExprId>
+        body: StmtId
+    }
+    ForIn {
+        left: ForInOfLeft
+        right: ExprId
+        body: StmtId
+    }
+    ForOf {
+        left: ForInOfLeft
+        right: ExprId
+        body: StmtId
+        is_await: bool
+    }
+    Return(Option<ExprId>)
+    Break(Option<Ident>)
+    Continue(Option<Ident>)
+    Throw(ExprId)
+    Try {
+        block: StmtId
+        handler: Option<CatchClause>
+        finalizer: Option<StmtId>
+    }
+    With {
+        object: ExprId
+        body: StmtId
+    }
+    Labeled {
+        label: Ident
+        body: StmtId
+    }
+    Debugger
+    ImportDecl {
+        specifiers: Vec<ImportSpec>
+        source: str
+        source_raw: str
+        source_span: Span
+        import_kind: ImportExportKind
+        attributes: Vec<ImportAttr>
+    }
+    ExportNamedDecl {
+        declaration: Option<StmtId>
+        specifiers: Vec<ExportSpec>
+        source: Option<str>
+        export_kind: ImportExportKind
+        attributes: Vec<ImportAttr>
+    }
+    ExportDefaultDecl {
+        declaration: ExportDefaultKind
+    }
+    ExportAllDecl {
+        exported: Option<Ident>
+        source: str
+        export_kind: ImportExportKind
+        attributes: Vec<ImportAttr>
+    }
+    TsInterfaceDecl {
+        id: Ident
+        type_params: Option<Vec<TypeParamId>>
+        extends_list: Vec<TsHeritage>
+        body: Vec<TsMemberId>
+        declare: bool
+    }
+    TsTypeAliasDecl {
+        id: Ident
+        type_params: Option<Vec<TypeParamId>>
+        type_ann: TypeId
+        declare: bool
+    }
+    TsEnumDecl {
+        id: Ident
+        members: Vec<TsEnumMember>
+        is_const: bool
+        declare: bool
+    }
+    TsModuleDecl {
+        id: TsModuleName
+        body: Option<TsModuleBody>
+        kind: TsModuleKind
+        declare: bool
+    }
+    TsImportEquals {
+        id: Ident
+        module_ref: TsModuleRef
+        is_export: bool
+        import_kind: ImportExportKind
+    }
+    TsExportAssignment(ExprId)
+    TsNamespaceExport(Ident)
+    Error
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+/// Template literal quasi segment.
+@derive(Eq, Show)
+pub struct TemplateElem {
+    pub raw: str
+    pub cooked: Option<str>
+    pub tail: bool
+    pub span: Span
+}
+
+/// Element inside an array literal (`expr` or `...expr`).
+@derive(Copy, Eq, Show)
+pub enum ArrayElem {
+    Expr(ExprId)
+    Spread(ExprId)
+}
+
+/// Argument inside a call or `new` expression (`expr` or `...expr`).
+@derive(Copy, Eq, Show)
+pub enum CallArg {
+    Expr(ExprId)
+    Spread(ExprId)
+}
+
+/// Property part of a member expression (`a.b`, `a.#b`, `a[b]`).
+@derive(Eq, Show)
+pub enum MemberProp {
+    Ident(Ident)
+    Private(Ident)
+    Computed(ExprId)
+}
+
+/// Body of an arrow function (`=> expr` or `=> { ... }`).
+@derive(Copy, Eq, Show)
+pub enum ArrowBody {
+    Expr(ExprId)
+    Block(StmtId)
+}
+
+/// Arena-allocated expression node.
+@derive(Eq, Show)
+pub struct Expr {
+    pub kind: ExprKind
+    pub span: Span
+}
+
+/// Discriminant for all JS, TS, and JSX expressions.
+@derive(Eq, Show)
+pub enum ExprKind {
+    Ident(str)
+    This
+    Super
+    NullLit
+    BoolLit(bool)
+    NumLit {
+        raw: str
+        value: f64
+    }
+    BigIntLit(str)
+    StrLit {
+        value: str
+        raw: str
+    }
+    RegExpLit {
+        pattern: str
+        flags: str
+    }
+    TemplateLit {
+        quasis: Vec<TemplateElem>
+        expressions: Vec<ExprId>
+    }
+    TaggedTemplate {
+        tag: ExprId
+        type_args: Option<Vec<TypeId>>
+        quasi: ExprId
+    }
+    ArrayLit(Vec<Option<ArrayElem>>)
+    ObjectLit(Vec<ObjPropId>)
+    FuncExpr(FuncData)
+    ArrowFunc {
+        type_params: Option<Vec<TypeParamId>>
+        params: Vec<ParamId>
+        return_type: Option<TypeId>
+        body: ArrowBody
+        is_async: bool
+    }
+    ClassExpr(ClassData)
+    Paren(ExprId)
+    Sequence(Vec<ExprId>)
+    Unary {
+        op: UnaryOp
+        arg: ExprId
+    }
+    Update {
+        op: UpdateOp
+        arg: ExprId
+        prefix: bool
+    }
+    Binary {
+        op: BinaryOp
+        left: ExprId
+        right: ExprId
+    }
+    Logical {
+        op: LogicalOp
+        left: ExprId
+        right: ExprId
+    }
+    Assign {
+        op: AssignOp
+        left: PatId
+        right: ExprId
+    }
+    Conditional {
+        cond: ExprId
+        consequent: ExprId
+        alternate: ExprId
+    }
+    Member {
+        object: ExprId
+        property: MemberProp
+        optional: bool
+    }
+    Call {
+        callee: ExprId
+        type_args: Option<Vec<TypeId>>
+        args: Vec<CallArg>
+        optional: bool
+    }
+    New {
+        callee: ExprId
+        type_args: Option<Vec<TypeId>>
+        args: Vec<CallArg>
+    }
+    Chain(ExprId)
+    Await(ExprId)
+    Yield {
+        arg: Option<ExprId>
+        delegate: bool
+    }
+    MetaProp {
+        meta: str
+        property: str
+    }
+    ImportExpr {
+        source: ExprId
+        options: Option<ExprId>
+    }
+    TsAs {
+        expr: ExprId
+        type_ann: TypeId
+    }
+    TsSatisfies {
+        expr: ExprId
+        type_ann: TypeId
+    }
+    TsNonNull(ExprId)
+    TsTypeAssertion {
+        type_ann: TypeId
+        expr: ExprId
+    }
+    TsInstantiation {
+        expr: ExprId
+        type_args: Vec<TypeId>
+    }
+    JsxElement {
+        opening: JsxOpening
+        children: Vec<JsxChildId>
+        closing: Option<JsxName>
+    }
+    JsxFragment {
+        children: Vec<JsxChildId>
+    }
+    Error
+}
+
+// ---------------------------------------------------------------------------
+// Object & Class Elements
+// ---------------------------------------------------------------------------
+
+/// Arena-allocated object literal property or spread element.
+@derive(Eq, Show)
+pub struct ObjProp {
+    pub kind: ObjPropKind
+    pub span: Span
+}
+
+/// Discriminant for object literal entries.
+@derive(Eq, Show)
+pub enum ObjPropKind {
+    Property {
+        key: PropKey
+        value: ExprId
+        shorthand: bool
+        method: bool
+        method_kind: MethodKind
+    }
+    Spread(ExprId)
+}
+
+/// Arena-allocated class body element.
+@derive(Eq, Show)
+pub struct ClassElem {
+    pub kind: ClassElemKind
+    pub span: Span
+}
+
+/// Discriminant for class body members.
+@derive(Eq, Show)
+pub enum ClassElemKind {
+    Method {
+        key: PropKey
+        method_kind: MethodKind
+        func: FuncData
+        is_static: bool
+        is_abstract: bool
+        is_override: bool
+        is_optional: bool
+        accessibility: Option<Accessibility>
+        decorators: Vec<ExprId>
+    }
+    Property {
+        key: PropKey
+        value: Option<ExprId>
+        type_ann: Option<TypeId>
+        is_static: bool
+        is_readonly: bool
+        is_abstract: bool
+        is_override: bool
+        is_declare: bool
+        is_optional: bool
+        is_definite: bool
+        is_accessor: bool
+        accessibility: Option<Accessibility>
+        decorators: Vec<ExprId>
+    }
+    StaticBlock(Vec<StmtId>)
+    IndexSignature {
+        param_name: Ident
+        param_type: TypeId
+        value_type: TypeId
+        is_readonly: bool
+        is_static: bool
+    }
+    Empty
+}
+
+// ---------------------------------------------------------------------------
+// Patterns & Parameters
+// ---------------------------------------------------------------------------
+
+/// Entry in an object destructuring pattern (`{ a, b: c = 1, ...rest }`).
+@derive(Eq, Show)
+pub enum ObjPatProp {
+    KeyValue {
+        key: PropKey
+        value: PatId
+        shorthand: bool
+        span: Span
+    }
+    Rest {
+        arg: PatId
+        span: Span
+    }
+}
+
+/// Arena-allocated binding/assignment pattern.
+@derive(Eq, Show)
+pub struct Pat {
+    pub kind: PatKind
+    pub span: Span
+}
+
+/// Discriminant for binding and assignment patterns.
+@derive(Eq, Show)
+pub enum PatKind {
+    Ident {
+        name: str
+        type_ann: Option<TypeId>
+        optional: bool
+    }
+    Array {
+        elements: Vec<Option<PatId>>
+        type_ann: Option<TypeId>
+        optional: bool
+    }
+    Object {
+        props: Vec<ObjPatProp>
+        type_ann: Option<TypeId>
+        optional: bool
+    }
+    Rest {
+        arg: PatId
+        type_ann: Option<TypeId>
+    }
+    Assign {
+        left: PatId
+        right: ExprId
+    }
+    Expr(ExprId)
+    Error
+}
+
+/// Arena-allocated formal parameter (supports TS parameter properties & decorators).
+@derive(Eq, Show)
+pub struct Param {
+    pub pat: PatId
+    pub decorators: Vec<ExprId>
+    pub accessibility: Option<Accessibility>
+    pub is_readonly: bool
+    pub is_override: bool
+    pub span: Span
+}
+
+// ---------------------------------------------------------------------------
+// TypeScript Types & Members
+// ---------------------------------------------------------------------------
+
+/// Qualified TypeScript entity name (`Foo` or `A.B.C`).
+@derive(Eq, Show)
+pub struct TsEntityName {
+    pub parts: Vec<Ident>
+    pub span: Span
+}
+
+/// Arena-allocated TypeScript type parameter (`const in out T extends U = V`).
+@derive(Eq, Show)
+pub struct TypeParam {
+    pub name: Ident
+    pub constraint: Option<TypeId>
+    pub default_type: Option<TypeId>
+    pub is_const: bool
+    pub is_in: bool
+    pub is_out: bool
+    pub span: Span
+}
+
+/// Mapped-type modifier state (`readonly`, `+readonly`, `-readonly`, or absent).
+@derive(Copy, Eq, Show)
+pub enum TsMappedMod {
+    Absent
+    Present
+    Plus
+    Minus
+}
+
+/// Prefix type operator (`keyof`, `unique`, `readonly`).
+@derive(Copy, Eq, Show)
+pub enum TsTypeOp {
+    Keyof
+    Unique
+    Readonly
+}
+
+/// Element inside a TypeScript tuple type (`[a: number, b?: string, ...boolean[]]`).
+@derive(Eq, Show)
+pub struct TsTupleElem {
+    pub label: Option<Ident>
+    pub optional: bool
+    pub is_rest: bool
+    pub elem_type: TypeId
+    pub span: Span
+}
+
+/// Arena-allocated member inside a TypeScript interface or object type literal.
+@derive(Eq, Show)
+pub struct TsMember {
+    pub kind: TsMemberKind
+    pub span: Span
+}
+
+/// Discriminant for TypeScript interface / type-literal signatures.
+@derive(Eq, Show)
+pub enum TsMemberKind {
+    Property {
+        key: PropKey
+        type_ann: Option<TypeId>
+        is_readonly: bool
+        is_optional: bool
+    }
+    Method {
+        key: PropKey
+        type_params: Option<Vec<TypeParamId>>
+        params: Vec<ParamId>
+        return_type: Option<TypeId>
+        is_optional: bool
+        method_kind: MethodKind
+    }
+    CallSignature {
+        type_params: Option<Vec<TypeParamId>>
+        params: Vec<ParamId>
+        return_type: Option<TypeId>
+    }
+    ConstructSignature {
+        type_params: Option<Vec<TypeParamId>>
+        params: Vec<ParamId>
+        return_type: Option<TypeId>
+    }
+    IndexSignature {
+        param_name: Ident
+        param_type: TypeId
+        value_type: TypeId
+        is_readonly: bool
+    }
+}
+
+/// Arena-allocated TypeScript type node.
+@derive(Eq, Show)
+pub struct TsType {
+    pub kind: TsTypeKind
+    pub span: Span
+}
+
+/// Discriminant for all TypeScript type expressions.
+@derive(Eq, Show)
+pub enum TsTypeKind {
+    Any
+    Unknown
+    Never
+    Void
+    Undefined
+    Null
+    Boolean
+    Number
+    String
+    BigInt
+    Symbol
+    Object
+    Intrinsic
+    This
+    LitStr {
+        value: str
+        raw: str
+    }
+    LitNum(str)
+    LitBigInt(str)
+    LitBool(bool)
+    TypeRef {
+        name: TsEntityName
+        type_args: Option<Vec<TypeId>>
+    }
+    Array(TypeId)
+    Tuple(Vec<TsTupleElem>)
+    Union(Vec<TypeId>)
+    Intersection(Vec<TypeId>)
+    Paren(TypeId)
+    Func {
+        type_params: Option<Vec<TypeParamId>>
+        params: Vec<ParamId>
+        return_type: TypeId
+        is_constructor: bool
+        is_abstract: bool
+    }
+    TypeLit(Vec<TsMemberId>)
+    Conditional {
+        check_type: TypeId
+        extends_type: TypeId
+        true_type: TypeId
+        false_type: TypeId
+    }
+    Mapped {
+        key_name: Ident
+        constraint: TypeId
+        name_type: Option<TypeId>
+        value_type: Option<TypeId>
+        readonly_mod: TsMappedMod
+        optional_mod: TsMappedMod
+    }
+    IndexedAccess {
+        object_type: TypeId
+        index_type: TypeId
+    }
+    TypeOp {
+        op: TsTypeOp
+        target: TypeId
+    }
+    TypeQuery {
+        expr_name: TsEntityName
+        type_args: Option<Vec<TypeId>>
+    }
+    Infer {
+        type_param: TypeParamId
+    }
+    Predicate {
+        param_name: str
+        asserts: bool
+        type_ann: Option<TypeId>
+    }
+    TemplateLit {
+        quasis: Vec<TemplateElem>
+        types: Vec<TypeId>
+    }
+    ImportType {
+        arg: str
+        qualifier: Option<TsEntityName>
+        type_args: Option<Vec<TypeId>>
+    }
+    Error
+}
+
+// ---------------------------------------------------------------------------
+// JSX / TSX Nodes
+// ---------------------------------------------------------------------------
+
+/// JSX element or attribute name (`div`, `svg:path`, `Foo.Bar.Baz`).
+@derive(Eq, Show)
+pub struct JsxName {
+    pub kind: JsxNameKind
+    pub span: Span
+}
+
+/// Discriminant for JSX names.
+@derive(Eq, Show)
+pub enum JsxNameKind {
+    Ident(str)
+    Namespaced { ns: str, name: str }
+    Member(Vec<str>)
+}
+
+/// Equality check for matching JSX opening and closing element names.
+pub fn JsxName.same_name(a: JsxName, b: JsxName) -> bool {
+    a.kind == b.kind
+}
+
+/// Format a JSX element name for diagnostics/printing.
+pub fn JsxName.to_name_str(n: JsxName) -> str {
+    match n.kind {
+        .Ident(s) => s.clone(),
+        .Namespaced { ns, name } => "$ns:$name",
+        .Member(parts) => std.text.join(parts, "."),
+    }
+}
+
+/// Value assigned to a JSX attribute (`"str"`, `{expr}`, `<Elem />`).
+@derive(Eq, Show)
+pub enum JsxAttrValue {
+    Str { value: str, raw: str, span: Span }
+    Expr { expression: ExprId, span: Span }
+    Element(ExprId)
+}
+
+/// Arena-allocated JSX attribute or `{...spread}` attribute.
+@derive(Eq, Show)
+pub struct JsxAttr {
+    pub kind: JsxAttrKind
+    pub span: Span
+}
+
+/// Discriminant for JSX attributes.
+@derive(Eq, Show)
+pub enum JsxAttrKind {
+    Attr {
+        name: JsxName
+        value: Option<JsxAttrValue>
+    }
+    Spread(ExprId)
+}
+
+/// Opening tag of a JSX element (`<Tag<T> a="1" {...p}>` or `<Tag />`).
+@derive(Eq, Show)
+pub struct JsxOpening {
+    pub name: JsxName
+    pub type_args: Option<Vec<TypeId>>
+    pub attrs: Vec<JsxAttrId>
+    pub self_closing: bool
+    pub span: Span
+}
+
+/// Arena-allocated child node inside a JSX element or fragment.
+@derive(Eq, Show)
+pub struct JsxChild {
+    pub kind: JsxChildKind
+    pub span: Span
+}
+
+/// Discriminant for JSX children.
+@derive(Eq, Show)
+pub enum JsxChildKind {
+    Text {
+        value: str
+        raw: str
+    }
+    Expr(Option<ExprId>)
+    Spread(ExprId)
+    Element(ExprId)
+}
+
+// ---------------------------------------------------------------------------
+// Typed AST Arena
+// ---------------------------------------------------------------------------
+
+/// Snapshot of arena vector lengths for zero-leak speculative backtracking.
+@derive(Eq, Show)
+pub struct ArenaCheckpoint {
+    pub exprs: u64
+    pub stmts: u64
+    pub pats: u64
+    pub types: u64
+    pub params: u64
+    pub type_params: u64
+    pub obj_props: u64
+    pub class_elems: u64
+    pub ts_members: u64
+    pub jsx_attrs: u64
+    pub jsx_children: u64
+}
+
+/// Flat vector-backed arena holding all AST nodes for a parsed file.
+@derive(Eq, Show)
+pub struct AstArena {
+    pub exprs: Vec<Expr>
+    pub stmts: Vec<Stmt>
+    pub pats: Vec<Pat>
+    pub types: Vec<TsType>
+    pub params: Vec<Param>
+    pub type_params: Vec<TypeParam>
+    pub obj_props: Vec<ObjProp>
+    pub class_elems: Vec<ClassElem>
+    pub ts_members: Vec<TsMember>
+    pub jsx_attrs: Vec<JsxAttr>
+    pub jsx_children: Vec<JsxChild>
+}
+
+/// Create an empty AST arena.
+pub fn AstArena.new() -> AstArena {
+    AstArena {
+        exprs: [],
+        stmts: [],
+        pats: [],
+        types: [],
+        params: [],
+        type_params: [],
+        obj_props: [],
+        class_elems: [],
+        ts_members: [],
+        jsx_attrs: [],
+        jsx_children: [],
+    }
+}
+
+/// Capture arena vector lengths before speculative parsing.
+pub fn AstArena.checkpoint(a: AstArena) -> ArenaCheckpoint {
+    ArenaCheckpoint {
+        exprs: a.exprs.len(),
+        stmts: a.stmts.len(),
+        pats: a.pats.len(),
+        types: a.types.len(),
+        params: a.params.len(),
+        type_params: a.type_params.len(),
+        obj_props: a.obj_props.len(),
+        class_elems: a.class_elems.len(),
+        ts_members: a.ts_members.len(),
+        jsx_attrs: a.jsx_attrs.len(),
+        jsx_children: a.jsx_children.len(),
+    }
+}
+
+/// Rewind arena allocations back to a previous checkpoint.
+pub fn AstArena.rewind(mut a: AstArena, cp: ArenaCheckpoint) {
+    a.exprs.truncate(cp.exprs)
+    a.stmts.truncate(cp.stmts)
+    a.pats.truncate(cp.pats)
+    a.types.truncate(cp.types)
+    a.params.truncate(cp.params)
+    a.type_params.truncate(cp.type_params)
+    a.obj_props.truncate(cp.obj_props)
+    a.class_elems.truncate(cp.class_elems)
+    a.ts_members.truncate(cp.ts_members)
+    a.jsx_attrs.truncate(cp.jsx_attrs)
+    a.jsx_children.truncate(cp.jsx_children)
+}
+
+/// Total number of allocated AST nodes across all arena tables.
+pub fn AstArena.node_count(a: AstArena) -> u64 {
+    a.exprs.len()
+        + a.stmts.len()
+        + a.pats.len()
+        + a.types.len()
+        + a.params.len()
+        + a.type_params.len()
+        + a.obj_props.len()
+        + a.class_elems.len()
+        + a.ts_members.len()
+        + a.jsx_attrs.len()
+        + a.jsx_children.len()
+}
+
+/// Allocate an expression node and return its typed `ExprId`.
+pub fn AstArena.alloc_expr(mut a: AstArena, move kind: ExprKind, span: Span) -> ExprId {
+    let id = a.exprs.len()
+    a.exprs.push(Expr { kind: move kind, span })
+    ExprId { id }
+}
+
+/// Allocate a statement node and return its typed `StmtId`.
+pub fn AstArena.alloc_stmt(mut a: AstArena, move kind: StmtKind, span: Span) -> StmtId {
+    let id = a.stmts.len()
+    a.stmts.push(Stmt { kind: move kind, span })
+    StmtId { id }
+}
+
+/// Allocate a pattern node and return its typed `PatId`.
+pub fn AstArena.alloc_pat(mut a: AstArena, move kind: PatKind, span: Span) -> PatId {
+    let id = a.pats.len()
+    a.pats.push(Pat { kind: move kind, span })
+    PatId { id }
+}
+
+/// Allocate a TypeScript type node and return its typed `TypeId`.
+pub fn AstArena.alloc_type(mut a: AstArena, move kind: TsTypeKind, span: Span) -> TypeId {
+    let id = a.types.len()
+    a.types.push(TsType { kind: move kind, span })
+    TypeId { id }
+}
+
+/// Allocate a formal parameter node and return its typed `ParamId`.
+pub fn AstArena.alloc_param(mut a: AstArena, move p: Param) -> ParamId {
+    let id = a.params.len()
+    a.params.push(move p)
+    ParamId { id }
+}
+
+/// Allocate a TypeScript type parameter node and return its typed `TypeParamId`.
+pub fn AstArena.alloc_type_param(mut a: AstArena, move tp: TypeParam) -> TypeParamId {
+    let id = a.type_params.len()
+    a.type_params.push(move tp)
+    TypeParamId { id }
+}
+
+/// Allocate an object property node and return its typed `ObjPropId`.
+pub fn AstArena.alloc_obj_prop(mut a: AstArena, move kind: ObjPropKind, span: Span) -> ObjPropId {
+    let id = a.obj_props.len()
+    a.obj_props.push(ObjProp { kind: move kind, span })
+    ObjPropId { id }
+}
+
+/// Allocate a class element node and return its typed `ClassElemId`.
+pub fn AstArena.alloc_class_elem(mut a: AstArena, move kind: ClassElemKind, span: Span) -> ClassElemId {
+    let id = a.class_elems.len()
+    a.class_elems.push(ClassElem { kind: move kind, span })
+    ClassElemId { id }
+}
+
+/// Allocate a TypeScript member node and return its typed `TsMemberId`.
+pub fn AstArena.alloc_ts_member(mut a: AstArena, move kind: TsMemberKind, span: Span) -> TsMemberId {
+    let id = a.ts_members.len()
+    a.ts_members.push(TsMember { kind: move kind, span })
+    TsMemberId { id }
+}
+
+/// Allocate a JSX attribute node and return its typed `JsxAttrId`.
+pub fn AstArena.alloc_jsx_attr(mut a: AstArena, move kind: JsxAttrKind, span: Span) -> JsxAttrId {
+    let id = a.jsx_attrs.len()
+    a.jsx_attrs.push(JsxAttr { kind: move kind, span })
+    JsxAttrId { id }
+}
+
+/// Allocate a JSX child node and return its typed `JsxChildId`.
+pub fn AstArena.alloc_jsx_child(mut a: AstArena, move kind: JsxChildKind, span: Span) -> JsxChildId {
+    let id = a.jsx_children.len()
+    a.jsx_children.push(JsxChild { kind: move kind, span })
+    JsxChildId { id }
+}
+
+/// Borrow an expression node from the arena by ID.
+pub fn AstArena.expr(a: AstArena, id: ExprId) -> view Expr {
+    a.exprs[id.id]
+}
+
+/// Borrow a statement node from the arena by ID.
+pub fn AstArena.stmt(a: AstArena, id: StmtId) -> view Stmt {
+    a.stmts[id.id]
+}
+
+/// Borrow a pattern node from the arena by ID.
+pub fn AstArena.pat(a: AstArena, id: PatId) -> view Pat {
+    a.pats[id.id]
+}
+
+/// Borrow a TypeScript type node from the arena by ID.
+pub fn AstArena.ts_type(a: AstArena, id: TypeId) -> view TsType {
+    a.types[id.id]
+}

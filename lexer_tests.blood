@@ -1,0 +1,163 @@
+/// Unit tests for SourceType, Span, LineIndex, rich diagnostics, and the ES2024/TS/JSX lexer.
+namespace oxc_parser
+
+test "source_type_from_path_detection" {
+    assert SourceType.from_path("index.js") == .Js
+    assert SourceType.from_path("mod.mjs") == .Mjs
+    assert SourceType.from_path("legacy.cjs") == .Cjs
+    assert SourceType.from_path("App.jsx") == .Jsx
+    assert SourceType.from_path("server.ts") == .Ts
+    assert SourceType.from_path("worker.mts") == .Ts
+    assert SourceType.from_path("node.cts") == .Ts
+    assert SourceType.from_path("Button.tsx") == .Tsx
+    assert SourceType.from_path("types.d.ts") == .Dts
+    assert SourceType.from_path("esm.d.mts") == .Dts
+    assert SourceType.from_path("cjs.d.cts") == .Dts
+    assert SourceType.Tsx.is_typescript()
+    assert SourceType.Tsx.is_jsx()
+    assert SourceType.Dts.is_typescript_definition()
+    assert SourceType.Js.is_javascript()
+    assert SourceType.Cjs.is_commonjs()
+    assert SourceType.Js.estree_kind() == "script"
+    assert SourceType.Mjs.estree_kind() == "module"
+    assert SourceType.Cjs.estree_kind() == "commonjs"
+}
+
+test "line_index_and_rich_diagnostic" {
+    let src = "const a = 1\r\nconst café = 2\nconst c = ;\n"
+    let idx = LineIndex.build(src)
+    assert idx.line_count() == 4
+    assert idx.line_col(src, 0) == LineCol { line: 1, column: 1 }
+    assert idx.line_col(src, 13) == LineCol { line: 2, column: 1 }
+    // `café` has 2-byte UTF-8 `é`; column counts Unicode scalars.
+    assert idx.line_text(src, 1) == "const a = 1"
+    assert idx.line_text(src, 2) == "const café = 2"
+    assert idx.line_text(src, 3) == "const c = ;"
+
+    let r = parse(src, .Js)
+    assert r.errors.len() >= 1
+    let rendered = r.errors[0].format_rich(src, "sample.js")
+    assert rendered.contains("sample.js:3:")
+    assert rendered.contains("const c = ;")
+    assert rendered.contains("^")
+}
+
+test "lexer_unicode_identifiers_and_escapes" {
+    let src = "const café = 1; const π = 3.14; const \\u0061bc = 2; const \\u{1F600}_x = 3;"
+    let r = parse(src, .Js)
+    assert r.is_ok()
+    assert r.program.body.len() == 4
+    // Check decoded escape identifier `\u0061bc` -> `abc`
+    let s2 = r.arena.stmts[r.program.body[2].id]
+    if s2.kind is .VarDecl { decls, .. } {
+        let pat = r.arena.pats[decls[0].pat.id]
+        if pat.kind is .Ident { name, .. } {
+            assert name == "abc"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "lexer_numbers_all_bases_bigint_and_separators" {
+    let src = "0; 42; 1_000_000; 3.14; .5; 1.; 1e10; 1e+10; 1e-5; 0xFF_AA; 0b1010_0101; 0o755; 123n; 0xffn; 0b101n; 0o77n;"
+    let r = parse(src, .Js)
+    assert r.is_ok()
+    assert r.program.body.len() == 16
+}
+
+test "lexer_number_error_diagnostics" {
+    let r1 = parse("const a = 1__0;", .Js)
+    assert r1.errors.len() >= 1
+    let r2 = parse("const b = 1.5n;", .Js)
+    assert r2.errors.len() >= 1
+    let r3 = parse("const c = 123abc;", .Js)
+    assert r3.errors.len() >= 1
+    let r4 = parse("const d = 0x;", .Js)
+    assert r4.errors.len() >= 1
+}
+
+test "lexer_strings_escapes_and_surrogates" {
+    let src = "const s1 = 'a\\nb\\tc\\0\\x41\\u0042\\u{43}'; const s2 = \"\\uD83D\\uDE00\"; const s3 = 'line\\\ncont';"
+    let r = parse(src, .Js)
+    assert r.is_ok()
+    assert r.program.body.len() == 3
+    let st0 = r.arena.stmts[r.program.body[0].id]
+    if st0.kind is .VarDecl { decls, .. } {
+        if decls[0].init is .Some(eid) {
+            if r.arena.exprs[eid.id].kind is .StrLit { value, .. } {
+                assert value.contains("ABC")
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "lexer_nested_template_literals_and_tagged_raw" {
+    let src = r#"const a = `outer ${1 + `inner ${2 + 3} end`} done`; const b = tag`raw\uZZZZ\xGG`;"#
+    let r = parse(src, .Js)
+    assert r.is_ok()
+    assert r.program.body.len() == 2
+
+    // Untagged template with invalid escape MUST report an error
+    let bad = parse(r#"const c = `bad\uZZZZ`;"#, .Js)
+    assert bad.errors.len() >= 1
+}
+
+test "lexer_comments_hashbang_and_newline_tracking" {
+    let src = "#!/usr/bin/env node\n// line comment\nconst a = 1 /* multi\nline */ \n const b = 2"
+    let r = parse(src, .Mjs)
+    assert r.is_ok()
+    assert r.program.hashbang == .Some("/usr/bin/env node")
+    assert r.comments.len() == 3
+    assert r.program.body.len() == 2
+}
+
+test "lexer_optional_chain_vs_decimal_ternary" {
+    // `a?.5:0` MUST lex `?` then `.5` (ternary), NOT `?.`!
+    let r = parse("const x = a?.5:0; const y = a?.b;", .Js)
+    assert r.is_ok()
+    assert r.program.body.len() == 2
+    let s0 = r.arena.stmts[r.program.body[0].id]
+    if s0.kind is .VarDecl { decls, .. } {
+        if decls[0].init is .Some(eid) {
+            assert r.arena.exprs[eid.id].kind is .Conditional { .. }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "lexer_regex_flags_validation" {
+    let ok = parse("const r = /[a/b]\\/c+/dgimsy;", .Js)
+    assert ok.is_ok()
+    let dup = parse("const r = /abc/gg;", .Js)
+    assert dup.errors.len() >= 1
+    let uv = parse("const r = /abc/uv;", .Js)
+    assert uv.errors.len() >= 1
+    let unterm = parse("const r = /abc\n;", .Js)
+    assert unterm.errors.len() >= 1
+}
+
+test "lexer_tokenize_punctuators" {
+    let toks = tokenize("??= ||= &&= **= >>>= <<= >>= ?. ...", .Js)
+    assert toks.len() == 9
+    assert toks[0].kind == .Question2Eq
+    assert toks[1].kind == .Pipe2Eq
+    assert toks[2].kind == .Amp2Eq
+    assert toks[3].kind == .Star2Eq
+    assert toks[4].kind == .ShiftRight3Eq
+    assert toks[5].kind == .ShiftLeftEq
+    assert toks[6].kind == .ShiftRightEq
+    assert toks[7].kind == .QuestionDot
+    assert toks[8].kind == .Dot3
+}

@@ -1,0 +1,121 @@
+# `oxc_parser` (Blood)
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/oxc-parser@v0.1.0 --name oxc_parser` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure-Blood (`v0.0.26`) JavaScript (ECMAScript 2024), TypeScript, and JSX/TSX lexer, parser, typed arena AST, ESTree JSON serializer, and pretty-printer/minifier — inspired by [`oxc-project/oxc`](https://github.com/oxc-project/oxc) (`crates/oxc_span`, `crates/oxc_ast`, `crates/oxc_parser`).
+
+- **Zero capabilities (`caps: []`) & zero `unsafe`:** 100% pure computation, no host I/O or FFI; runs identically on native targets, the Blood BIR VM, and `wasm32-unknown-unknown`.
+- **Flat typed-ID arena (`AstArena`):** All AST nodes live in contiguous `Vec` tables indexed by `Copy` typed handles (`ExprId`, `StmtId`, `PatId`, `TypeId`, `ParamId`, `TypeParamId`, `ObjPropId`, `ClassElemId`, `TsMemberId`, `JsxAttrId`, `JsxChildId`) with lossless `ArenaCheckpoint` / `rewind` backtracking.
+- **Contextual pull lexer:** Re-lexes `/` vs `/regex/flags`, nested template literal continuations `` `a ${`b`} c` ``, JSX child text / verbatim attributes / hyphenated names, and TypeScript nested generic closers (`>>`, `>>>`, `>=`, `<<`) on demand.
+- **Multi-error recovery & rich diagnostics:** Collects multiple diagnostics in a single pass with UTF-8 byte spans, O(log N) line/column lookup (`LineIndex`), source excerpts, and `^^^` caret underlines.
+
+## Installation (Blood)
+
+Add as a Git or workspace dependency in `package.blood`:
+
+```blood
+Package {
+    name: "my_tool"
+    deps: [
+        Dep {
+            name: "oxc_parser"
+            source: .Git { url: "https://github.com/blood-libs/oxc-parser.git", tag: "v0.1.0" }
+            caps: []
+        }
+    ]
+}
+```
+
+## Quick Start
+
+```blood
+namespace example
+
+pub fn inspect_tsx(source: str) -> str {
+    let result = oxc_parser.parse_path(source, "App.tsx")
+    if !result.is_ok() {
+        return result.errors[0].format_rich(source, "App.tsx")
+    }
+    oxc_parser.to_estree_json_pretty(result)
+}
+
+pub fn minify_js(source: str) -> str {
+    let result = oxc_parser.parse(source, .Mjs)
+    oxc_parser.minify_ast(result)
+}
+```
+
+## Module Layout
+
+| File | Responsibility |
+|---|---|
+| `span.blood` | `SourceType`, `Span`, `LineCol`, `LineIndex`, `Diagnostic`, rich caret renderer |
+| `token.blood` | Complete ES2024 + TS + JSX `TokenKind`, keyword lookup, `Token`, `Comment` |
+| `ast.blood` | Typed `NodeId` handles, JS/TS/JSX AST nodes, `AstArena` with `checkpoint`/`rewind` |
+| `lexer.blood` | Pull lexer with Unicode identifiers/escapes, numbers, strings, templates, regex, JSX, TS angles |
+| `parser.blood` | `Parser` state, `ParserContext` flags, checkpoints, ASI, error recovery, `parse`/`parse_path` |
+| `parser_expr.blood` | Pratt expression parser, arrow cover-grammar, optional chaining, TS expressions |
+| `parser_stmt.blood` | Statements, destructuring, functions, classes, decorators, ES/TS modules |
+| `parser_ts.blood` | TypeScript types (conditional, mapped, template, tuple, function, object) & declarations |
+| `parser_jsx.blood` | JSX/TSX elements, fragments, namespaces, members, entities, TSX `<T,>` disambiguation |
+| `serialize.blood` | `to_estree_json` and `to_estree_json_pretty` (RFC 8259 compliant ESTree/TSESTree JSON) |
+| `printer.blood` | `print_ast`, `minify_ast`, `print_ast_with` (`PrintOptions`) |
+| `*_tests.blood` | 41 unit, conformance, round-trip, ecosystem, and error-recovery tests |
+
+## Feature & Parity Matrix vs `oxc_parser`
+
+| Area | Coverage | Notes |
+|---|---|---|
+| **SourceType & Spans** | Full | `Js`, `Mjs`, `Cjs`, `Jsx`, `Ts`, `Tsx`, `Dts`; `from_path`; `LineIndex` (`\n`, `\r\n`, `\r`, LS/PS); rich caret diagnostics |
+| **ECMAScript 2024 Lexer** | Full | Unicode IDs & `\uXXXX`/`\u{...}` surrogate pairs, all numeric bases & `_` separators & BigInt, string escapes, nested templates & tagged raw escapes, regex vs `/` with flag validation, comments, `#!` hashbang |
+| **ASI & Restricted Productions** | Full | `return`/`break`/`continue`/`throw`/postfix `++`/`--` newline rules, ES6 `do..while` ASI, `let` sloppy-mode disambiguation |
+| **ECMAScript Expressions** | Full | Full 11-level Pratt precedence + right-assoc `**`, forbidden `??`+`&&`/`\|\|` mix, `-x ** y` guard, `?.` optional chaining (`ChainExpression`), `??=`/`\|\|=`/`&&=`/`**=`, spread, tagged templates, `import()`, `import.meta`, `new.target`, cover-grammar arrows & destructuring assignments |
+| **ECMAScript Statements & OOP** | Full | `var`/`let`/`const`/`using`/`await using`, destructuring + defaults + rest, `function`/`async`/`*`, classes (`extends`, `static`, `get`/`set`, `#private`, `#priv in obj`, `static {}`, `accessor`, `@decorators`), `for`/`for..in`/`for..of`/`for await`, `switch`, `try`/`catch`/`finally` (optional catch), `with`, labels, `import`/`export` + import attributes |
+| **TypeScript Types** | Full | Primitives, literals, unions/intersections (with leading `\|`/`&`), arrays, labeled/optional/rest tuples, generics (`const`/`in`/`out`, `>>`/`>>>` splitting), conditional + `infer U extends C`, mapped types (`+`/`-`/`readonly`/`?`/`as`), template literal types, `keyof`/`readonly`/`unique`, `typeof`, indexed access, `import()` types, function & `abstract new` types, type predicates (`x is T`, `asserts x is T`) |
+| **TypeScript Declarations & Exprs** | Full | `interface`, `type`, `enum` / `const enum`, `namespace` / `module` / `declare global`, `declare ...`, `import type` / `export type` (incl. `import type from from`), `import = require()`, `export =`, `export as namespace`, `as` (`as const`), `satisfies`, `!`, `<T>expr`, generic calls & instantiation expressions, class modifiers/overloads/parameter properties, `.d.ts` |
+| **JSX & TSX** | Full | Elements, self-closing, fragments `<>...</>`, namespaces (`svg:path`), member names (`UI.Button`), hyphenated names (`data-testid`), HTML entity decoding, `{expr}`, `{/* empty */}`, `{...spread}`, TS generic tags `<List<T> />`, TSX `<T,>`/`<T extends U>`/`<T = U>`/`<const T>` arrow disambiguation, mismatched closing tag diagnostics |
+| **ESTree JSON & Codegen** | Full | `to_estree_json`, `to_estree_json_pretty`, `print_ast`, `minify_ast` with operator-spacing safety (`+ +`, `- -`, `in`, `typeof`, `return`) |
+| **Error Recovery** | Full | Statement-boundary recovery collecting multiple diagnostics + recursion depth guard (`MAX_PARSE_DEPTH = 256`) |
+
+## Known Limitations
+
+- **Full Unicode ID_Start/ID_Continue tables:** Uses Blood `std.text.is_alphabetic` / `std.text.is_alphanumeric` plus explicit ZWNJ/ZWJ/combining-mark ranges rather than embedding the full Unicode UCD `ID_Start`/`ID_Continue` bitmap tables.
+- **Strict-mode semantic early errors:** Syntactic parsing is complete, while post-parse semantic checks (e.g. duplicate lexical bindings across scopes, strict-mode `eval`/`arguments` assignment checks, invalid `break`/`continue` target resolution across scopes) belong to a semantic analyzer pass (analogous to `oxc_semantic`).
+- **Stage-3/legacy syntax omitted:** HTML-like script comments (`<!--` / `-->`) and legacy non-standard Flow/TypeScript-pre-2.0 extensions are not enabled.
+- **Minifier scope:** `minify_ast` performs whitespace/newline elision and separator-safe token spacing without identifier mangling or dead-code elimination (analogous to `oxc_codegen` minify mode rather than `oxc_minifier`).
+
+## Validation
+
+```sh
+blood check
+blood test --engine native   # or --engine vm
+blood lint
+```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `oxc-project/oxc` (`oxc_parser` 0.165.1) using identical fixtures, identical FNV-1a 64-bit output checksums (`14394244225588053360`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Lex and parse 204 KiB of TypeScript + JSX/TSX + ES2024 source (868 top-level statements) with 0 errors and fold every statement kind and exact byte `(start, end)` span.
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 1.709 ms/call | 1.080 ms/call | Rust 1.58× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 12176 KiB | 4852 KiB | 151% |
+| **Native ELF binary** (stripped release) | 423.3 KiB | 1285.9 KiB | -67% |
+| **Release build time** (cold) | 1.9s | 35.5s | 18.7× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 3.224 ms/call | 1.001 ms/call | Rust 3.22× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 327.4 KiB / **115.2 KiB** | 1023.8 KiB / 313.2 KiB | -63% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 168.5 KiB / **78.5 KiB** | 524.4 KiB / 217.5 KiB | -64% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=41 executed=41 passed=41 failed=0 skipped=0 refused=0` (0.95s) | — | 0 failed, 0 refused |
+
+> **Honest note:** With `0 unsafe`, Blood parses at ~119 MB/s natively — within 1.58× of Oxc Rust (~188 MB/s, bumpalo arena + `unsafe`) — while producing a 67% smaller native binary, 64% smaller gzipped WASM (`78.5 KiB` vs `217.5 KiB`), and 18.7× faster build (`1.9s` vs `35.5s`). Oxc Rust wins on Peak RSS (`4.9 MB` vs `12.2 MB`) thanks to its bumpalo arena.
+<!-- blood-libs:benchmarks:end -->
+
+## License & Credits
+
+Licensed under the **MIT License** — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).
+Inspired by [OXC](https://github.com/oxc-project/oxc) (VoidZero Inc. & Boshen).

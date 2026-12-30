@@ -1,0 +1,386 @@
+/// JSX and TSX parser: elements, fragments, namespaces, member names, hyphenated tags,
+/// spread attributes, JSX children, TS generic arguments on JSX tags, and TSX
+/// `<T>(x: T) => x` vs `<Tag>` disambiguation.
+namespace oxc_parser
+
+/// Parse a JSX element (`<Tag>...</Tag>`, `<Tag />`) or JSX fragment (`<>...</>`).
+/// In `.tsx`, disambiguates generic arrow functions (`<T,>(x: T) => x`, `<T extends U>(x: T) => x`).
+priv fn parse_jsx_or_generic_arrow(mut p: Parser) -> ExprId {
+    if p_is_ts(p) && p_at(p, .LAngle) {
+        let cp = p_checkpoint(p)
+        if looks_like_tsx_generic_arrow(mut p) {
+            p_rewind(mut p, cp)
+            let arrow_opt = try_parse_generic_arrow(mut p)
+            if arrow_opt is .Some(eid) {
+                return eid
+            }
+            p_rewind(mut p, cp)
+        } else {
+            p_rewind(mut p, cp)
+        }
+    }
+    parse_jsx_element_or_fragment(mut p, false)
+}
+
+/// Fast lookahead checking if `<...` in `.tsx` can start a generic arrow function
+/// (`<T,>`, `<T extends ...>`, `<T = ...>`, `<const T...>`).
+priv fn looks_like_tsx_generic_arrow(mut p: Parser) -> bool {
+    if !p_at(p, .LAngle) {
+        return false
+    }
+    p_advance(mut p) // `<`
+    // `<const T...>`
+    if p_at(p, .Const) {
+        p_advance(mut p)
+        if !p.tok.kind.is_binding_identifier() {
+            return false
+        }
+        p_advance(mut p)
+        return p.tok.kind is .Comma | .Extends | .Eq | .RAngle
+    }
+    if !p.tok.kind.is_binding_identifier() {
+        return false
+    }
+    // Check if followed by `-` (hyphenated JSX tag name cannot be a TS type param)
+    let after = p.lex.pos
+    if after < p.lex.len && p.lex.source.byte(after) == '-' {
+        return false
+    }
+    p_advance(mut p) // `T`
+    // In `.tsx`, `<T>` alone without `,`, `extends`, or `=` is ALWAYS a JSX opening tag!
+    // `<T,>`, `<T extends U>`, `<T = U>` can start a generic arrow function.
+    p.tok.kind is .Comma | .Extends | .Eq
+}
+
+/// Parse `<...>` as a JSXElement or JSXFragment.
+/// `in_child` controls whether the closing `>` switches the lexer into JSX child mode.
+priv fn parse_jsx_element_or_fragment(mut p: Parser, in_child: bool) -> ExprId {
+    if !p_enter_depth(mut p) {
+        return p.arena.alloc_expr(.Error, p.tok.span)
+    }
+    let start = p_start(p)
+    let _ = p_expect(mut p, .LAngle)
+
+    // Fragment: `<> ... </>`
+    if p_at(p, .RAngle) {
+        p_advance_jsx_child(mut p)
+        let children = parse_jsx_children(mut p)
+        // Expect `</>`
+        if p_at(p, .LAngle) {
+            p_advance(mut p) // `<`
+            let _ = p_expect(mut p, .Slash)
+            if !p_at(p, .RAngle) {
+                let bad_name = parse_jsx_element_name(mut p)
+                p_error(
+                    mut p,
+                    "expected closing JSX fragment '</>', found '</${bad_name.to_name_str()}>'",
+                    bad_name.span,
+                )
+            }
+            if p_at(p, .RAngle) {
+                if in_child {
+                    p_advance_jsx_child(mut p)
+                } else {
+                    p_advance(mut p)
+                }
+            }
+        } else {
+            p_error(mut p, "expected closing JSX fragment '</>'", p.tok.span)
+        }
+        p_leave_depth(mut p)
+        let sp = p_end_span(p, start)
+        return p.arena.alloc_expr(.JsxFragment { children: move children }, sp)
+    }
+
+    // Element: `<Name<TypeArgs>? attrs... />` or `<Name ...> children </Name>`
+    let name = parse_jsx_element_name(mut p)
+
+    // Optional TypeScript type arguments on JSX opening tag: `<List<Item> ...>`
+    let type_args: Option<Vec<TypeId>> = if p_is_ts(p) && p_at(p, .LAngle) {
+        let cp = p_checkpoint(p)
+        let args = parse_ts_type_arguments(mut p)
+        if p.errors.len() == cp.errors_len && !(p.tok.kind is .Eof) {
+            .Some(move args)
+        } else {
+            p_rewind(mut p, cp)
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let attrs: Vec<JsxAttrId> = []
+    while !(p.tok.kind is .Slash | .RAngle | .Eof) {
+        let attr_start = p_start(p)
+        if p_at(p, .LBrace) {
+            // Spread attribute `{...expr}`
+            p_advance(mut p)
+            let _ = p_expect(mut p, .Dot3)
+            let saved_in = p.ctx.in_allowed
+            p.ctx.in_allowed = true
+            let spread_expr = parse_assignment_expr(mut p)
+            p.ctx.in_allowed = saved_in
+            let _ = p_expect_closing(mut p, .RBrace, Span.empty(attr_start))
+            let asp = p_end_span(p, attr_start)
+            attrs.push(p.arena.alloc_jsx_attr(.Spread(spread_expr), asp))
+        } else if p.tok.kind.is_identifier_name() {
+            let attr_name = parse_jsx_attr_name(mut p)
+            let val: Option<JsxAttrValue> = if p_at(p, .Eq) {
+                p_advance_jsx_attr_value(mut p)
+                .Some(parse_jsx_attr_value(mut p))
+            } else {
+                .None
+            }
+            let asp = p_end_span(p, attr_start)
+            attrs.push(p.arena.alloc_jsx_attr(.Attr { name: move attr_name, value: move val }, asp))
+        } else {
+            let got = p.tok.kind.label()
+            p_error(mut p, "expected JSX attribute or '>', found '$got'", p.tok.span)
+            p_advance(mut p)
+            break
+        }
+    }
+
+    let self_closing = false
+    if p_at(p, .Slash) {
+        self_closing = true
+        p_advance(mut p)
+        if p_at(p, .RAngle) {
+            if in_child {
+                p_advance_jsx_child(mut p)
+            } else {
+                p_advance(mut p)
+            }
+        } else {
+            p_error(mut p, "expected '>' after '/' in self-closing JSX element", p.tok.span)
+        }
+    } else if p_at(p, .RAngle) {
+        p_advance_jsx_child(mut p)
+    } else {
+        p_error(mut p, "expected '>' to close JSX opening tag", p.tok.span)
+    }
+
+    let open_span = p_end_span(p, start)
+    let opening = JsxOpening {
+        name: name.clone(),
+        type_args: move type_args,
+        attrs: move attrs,
+        self_closing,
+        span: open_span,
+    }
+
+    if self_closing {
+        p_leave_depth(mut p)
+        return p.arena.alloc_expr(
+            .JsxElement { opening: move opening, children: [], closing: .None },
+            open_span,
+        )
+    }
+
+    let children = parse_jsx_children(mut p)
+    let closing: Option<JsxName> = .None
+    if p_at(p, .LAngle) {
+        p_advance(mut p) // `<`
+        let _ = p_expect(mut p, .Slash)
+        if p.tok.kind.is_identifier_name() {
+            let close_name = parse_jsx_element_name(mut p)
+            if !JsxName.same_name(name, close_name) {
+                p_error_help(
+                    mut p,
+                    "mismatched JSX closing tag '</${close_name.to_name_str()}>'",
+                    close_name.span,
+                    "expected closing tag '</${name.to_name_str()}>'",
+                )
+            }
+            closing = .Some(move close_name)
+        } else {
+            p_error(mut p, "expected closing JSX tag name '</${name.to_name_str()}>'", p.tok.span)
+        }
+        if p_at(p, .RAngle) {
+            if in_child {
+                p_advance_jsx_child(mut p)
+            } else {
+                p_advance(mut p)
+            }
+        } else {
+            p_error(mut p, "expected '>' after JSX closing tag", p.tok.span)
+        }
+    } else {
+        p_error(mut p, "unclosed JSX element '<${name.to_name_str()}>'", open_span)
+    }
+
+    p_leave_depth(mut p)
+    let sp = p_end_span(p, start)
+    p.arena.alloc_expr(
+        .JsxElement { opening: move opening, children: move children, closing: move closing },
+        sp,
+    )
+}
+
+priv fn parse_jsx_element_name(mut p: Parser) -> JsxName {
+    let start = p_start(p)
+    p_continue_jsx_ident(mut p)
+    let first = if p.tok.kind.is_identifier_name() {
+        let s = p_cur_text(p)
+        p_advance(mut p)
+        s
+    } else {
+        p_error(mut p, "expected JSX identifier", p.tok.span)
+        ""
+    }
+
+    // Namespaced name: `svg:path`
+    if p_at(p, .Colon) {
+        p_advance(mut p)
+        p_continue_jsx_ident(mut p)
+        let second = if p.tok.kind.is_identifier_name() {
+            let s = p_cur_text(p)
+            p_advance(mut p)
+            s
+        } else {
+            p_error(mut p, "expected JSX identifier after ':'", p.tok.span)
+            ""
+        }
+        return JsxName {
+            kind: .Namespaced { ns: move first, name: move second },
+            span: p_end_span(p, start),
+        }
+    }
+
+    // Member expression name: `Foo.Bar.Baz`
+    if p_at(p, .Dot) {
+        let parts: Vec<str> = [move first]
+        while p_eat(mut p, .Dot) {
+            p_continue_jsx_ident(mut p)
+            if p.tok.kind.is_identifier_name() {
+                parts.push(p_cur_text(p))
+                p_advance(mut p)
+            } else {
+                p_error(mut p, "expected JSX member identifier after '.'", p.tok.span)
+                break
+            }
+        }
+        return JsxName { kind: .Member(move parts), span: p_end_span(p, start) }
+    }
+
+    JsxName { kind: .Ident(move first), span: p_end_span(p, start) }
+}
+
+priv fn parse_jsx_attr_name(mut p: Parser) -> JsxName {
+    let start = p_start(p)
+    p_continue_jsx_ident(mut p)
+    let first = p_cur_text(p)
+    p_advance(mut p)
+    if p_at(p, .Colon) {
+        p_advance(mut p)
+        p_continue_jsx_ident(mut p)
+        let second = if p.tok.kind.is_identifier_name() {
+            let s = p_cur_text(p)
+            p_advance(mut p)
+            s
+        } else {
+            p_error(mut p, "expected JSX attribute name after ':'", p.tok.span)
+            ""
+        }
+        return JsxName {
+            kind: .Namespaced { ns: move first, name: move second },
+            span: p_end_span(p, start),
+        }
+    }
+    JsxName { kind: .Ident(move first), span: p_end_span(p, start) }
+}
+
+priv fn parse_jsx_attr_value(mut p: Parser) -> JsxAttrValue {
+    let start = p_start(p)
+    if p_at(p, .Str) {
+        let val = p.cur_str.clone()
+        let raw = p.cur_extra.clone()
+        let sp = p.tok.span
+        p_advance(mut p)
+        return .Str { value: move val, raw: move raw, span: sp }
+    }
+    if p_at(p, .LBrace) {
+        p_advance(mut p)
+        let saved_in = p.ctx.in_allowed
+        p.ctx.in_allowed = true
+        let expr = parse_expr(mut p)
+        p.ctx.in_allowed = saved_in
+        let _ = p_expect_closing(mut p, .RBrace, Span.empty(start))
+        return .Expr { expression: expr, span: p_end_span(p, start) }
+    }
+    if p_at(p, .LAngle) {
+        let elem = parse_jsx_element_or_fragment(mut p, false)
+        return .Element(elem)
+    }
+    let got = p.tok.kind.label()
+    p_error(mut p, "expected JSX attribute value (string, '{{expr}}', or element), found '$got'", p.tok.span)
+    let err_expr = p.arena.alloc_expr(.Error, p.tok.span)
+    .Expr { expression: err_expr, span: p.tok.span }
+}
+
+priv fn parse_jsx_children(mut p: Parser) -> Vec<JsxChildId> {
+    let children: Vec<JsxChildId> = []
+    while !p_at(p, .Eof) {
+        if p_at(p, .JsxText) {
+            let val = p.cur_str.clone()
+            let raw = p.cur_extra.clone()
+            let sp = p.tok.span
+            p_advance_jsx_child(mut p)
+            children.push(p.arena.alloc_jsx_child(.Text { value: move val, raw: move raw }, sp))
+        } else if p_at(p, .LBrace) {
+            let cstart = p_start(p)
+            p_advance(mut p) // `{` — switch to normal JS expression lexing
+            if p_at(p, .RBrace) {
+                // Empty expression container `{/* comment */}`
+                p_advance_jsx_child(mut p)
+                let csp = p_end_span(p, cstart)
+                children.push(p.arena.alloc_jsx_child(.Expr(.None), csp))
+            } else if p_at(p, .Dot3) {
+                p_advance(mut p)
+                let saved_in = p.ctx.in_allowed
+                p.ctx.in_allowed = true
+                let expr = parse_assignment_expr(mut p)
+                p.ctx.in_allowed = saved_in
+                if p_at(p, .RBrace) {
+                    p_advance_jsx_child(mut p)
+                } else {
+                    p_error(mut p, "expected '}' after JSX spread child", p.tok.span)
+                }
+                let csp = p_end_span(p, cstart)
+                children.push(p.arena.alloc_jsx_child(.Spread(expr), csp))
+            } else {
+                let saved_in = p.ctx.in_allowed
+                p.ctx.in_allowed = true
+                let expr = parse_expr(mut p)
+                p.ctx.in_allowed = saved_in
+                if p_at(p, .RBrace) {
+                    p_advance_jsx_child(mut p)
+                } else {
+                    p_error(mut p, "expected '}' after JSX expression child", p.tok.span)
+                    p_advance_jsx_child(mut p)
+                }
+                let csp = p_end_span(p, cstart)
+                children.push(p.arena.alloc_jsx_child(.Expr(.Some(expr)), csp))
+            }
+        } else if p_at(p, .LAngle) {
+            // Check if this is a closing tag `</` by peeking the next byte in source
+            let next_pos = p.tok.span.end
+            let saved_cp = p.lex.checkpoint()
+            let peek = p.lex.next_token()
+            p.lex.rewind(saved_cp)
+            let _ = next_pos
+            if peek.kind is .Slash {
+                break
+            }
+            let child_elem = parse_jsx_element_or_fragment(mut p, true)
+            let csp = p.arena.exprs[child_elem.id].span
+            children.push(p.arena.alloc_jsx_child(.Element(child_elem), csp))
+        } else if p_at(p, .RBrace) || p_at(p, .RAngle) {
+            p_error(mut p, "unexpected '${p.tok.kind.label()}' in JSX text (escape it inside an expression)", p.tok.span)
+            p_advance_jsx_child(mut p)
+        } else {
+            break
+        }
+    }
+    children
+}

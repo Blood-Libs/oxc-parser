@@ -1,0 +1,598 @@
+/// ECMAScript 2024, TypeScript, and JSX token kinds, token records, and comments.
+namespace oxc_parser
+
+/// Comment flavor captured by the lexer.
+@derive(Copy, Eq, Show)
+pub enum CommentKind {
+    Line
+    Block
+    Hashbang
+}
+
+/// Source comment captured alongside the AST.
+@derive(Copy, Eq, Show)
+pub struct Comment {
+    pub kind: CommentKind
+    pub span: Span
+}
+
+/// Complete lexical token kinds covering ES2024, TypeScript, and JSX.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Eof
+    Invalid
+    Hashbang
+    // Identifiers
+    Ident
+    PrivateIdent
+    // Literals
+    Null
+    True
+    False
+    Number
+    BigInt
+    Str
+    RegExp
+    NoSubstitutionTemplate
+    TemplateHead
+    TemplateMiddle
+    TemplateTail
+    JsxText
+    // Reserved keywords (ECMAScript)
+    Await
+    Break
+    Case
+    Catch
+    Class
+    Const
+    Continue
+    Debugger
+    Default
+    Delete
+    Do
+    Else
+    Enum
+    Export
+    Extends
+    Finally
+    For
+    Function
+    If
+    Import
+    In
+    Instanceof
+    New
+    Return
+    Super
+    Switch
+    This
+    Throw
+    Try
+    Typeof
+    Var
+    Void
+    While
+    With
+    // Strict-mode & contextual JS keywords
+    Implements
+    Interface
+    Let
+    Package
+    Private
+    Protected
+    Public
+    Static
+    Yield
+    Async
+    From
+    Get
+    Meta
+    Of
+    Set
+    Target
+    Accessor
+    Using
+    // TypeScript contextual keywords
+    Abstract
+    Any
+    As
+    Assert
+    Asserts
+    BigIntKw
+    BooleanKw
+    Constructor
+    Declare
+    Global
+    Infer
+    Intrinsic
+    Is
+    Keyof
+    Module
+    Namespace
+    Never
+    NumberKw
+    ObjectKw
+    Out
+    Override
+    Readonly
+    Require
+    Satisfies
+    StringKw
+    SymbolKw
+    Type
+    UndefinedKw
+    Unique
+    Unknown
+    // Punctuators & operators
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBrack
+    RBrack
+    Dot
+    Dot3
+    Semicolon
+    Comma
+    LAngle
+    RAngle
+    LtEq
+    GtEq
+    Eq2
+    Neq
+    Eq3
+    Neq2
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Star2
+    Plus2
+    Minus2
+    ShiftLeft
+    ShiftRight
+    ShiftRight3
+    Amp
+    Pipe
+    Caret
+    Bang
+    Tilde
+    Amp2
+    Pipe2
+    Question2
+    Question
+    QuestionDot
+    Colon
+    Eq
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    PercentEq
+    Star2Eq
+    ShiftLeftEq
+    ShiftRightEq
+    ShiftRight3Eq
+    AmpEq
+    PipeEq
+    CaretEq
+    Amp2Eq
+    Pipe2Eq
+    Question2Eq
+    Arrow
+    At
+}
+
+/// A scanned lexical token with span, preceding-newline flag (for ASI), and escape flag.
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub span: Span
+    pub has_newline_before: bool
+    pub escaped: bool
+}
+
+/// Create a token with default flags (`has_newline_before = false`, `escaped = false`).
+pub fn Token.plain(kind: TokenKind, span: Span) -> Token {
+    Token { kind, span, has_newline_before: false, escaped: false }
+}
+
+/// Internal constructor used by the lexer.
+priv fn make_token(kind: TokenKind, span: Span, has_newline_before: bool, escaped: bool) -> Token {
+    Token { kind, span, has_newline_before, escaped }
+}
+
+/// Look up whether an unescaped identifier matches a JS or TS keyword.
+pub fn keyword_from_str(word: str) -> TokenKind {
+    match word {
+        "as" => .As,
+        "do" => .Do,
+        "if" => .If,
+        "in" => .In,
+        "is" => .Is,
+        "of" => .Of,
+        "any" => .Any,
+        "for" => .For,
+        "get" => .Get,
+        "let" => .Let,
+        "new" => .New,
+        "out" => .Out,
+        "set" => .Set,
+        "try" => .Try,
+        "var" => .Var,
+        "case" => .Case,
+        "else" => .Else,
+        "enum" => .Enum,
+        "from" => .From,
+        "meta" => .Meta,
+        "null" => .Null,
+        "this" => .This,
+        "true" => .True,
+        "type" => .Type,
+        "void" => .Void,
+        "with" => .With,
+        "async" => .Async,
+        "await" => .Await,
+        "break" => .Break,
+        "catch" => .Catch,
+        "class" => .Class,
+        "const" => .Const,
+        "false" => .False,
+        "infer" => .Infer,
+        "keyof" => .Keyof,
+        "never" => .Never,
+        "super" => .Super,
+        "throw" => .Throw,
+        "using" => .Using,
+        "while" => .While,
+        "yield" => .Yield,
+        "assert" => .Assert,
+        "bigint" => .BigIntKw,
+        "delete" => .Delete,
+        "export" => .Export,
+        "global" => .Global,
+        "import" => .Import,
+        "module" => .Module,
+        "number" => .NumberKw,
+        "object" => .ObjectKw,
+        "public" => .Public,
+        "return" => .Return,
+        "static" => .Static,
+        "string" => .StringKw,
+        "switch" => .Switch,
+        "symbol" => .SymbolKw,
+        "target" => .Target,
+        "typeof" => .Typeof,
+        "unique" => .Unique,
+        "asserts" => .Asserts,
+        "boolean" => .BooleanKw,
+        "declare" => .Declare,
+        "default" => .Default,
+        "extends" => .Extends,
+        "finally" => .Finally,
+        "package" => .Package,
+        "private" => .Private,
+        "require" => .Require,
+        "unknown" => .Unknown,
+        "abstract" => .Abstract,
+        "accessor" => .Accessor,
+        "continue" => .Continue,
+        "debugger" => .Debugger,
+        "function" => .Function,
+        "override" => .Override,
+        "readonly" => .Readonly,
+        "interface" => .Interface,
+        "intrinsic" => .Intrinsic,
+        "namespace" => .Namespace,
+        "protected" => .Protected,
+        "satisfies" => .Satisfies,
+        "undefined" => .UndefinedKw,
+        "implements" => .Implements,
+        "instanceof" => .Instanceof,
+        "constructor" => .Constructor,
+        _ => .Ident,
+    }
+}
+
+/// True if `k` is an ECMAScript hard-reserved keyword (cannot be used as a normal identifier).
+pub fn TokenKind.is_reserved_keyword(k: TokenKind) -> bool {
+    k is .Break
+        | .Case
+        | .Catch
+        | .Class
+        | .Const
+        | .Continue
+        | .Debugger
+        | .Default
+        | .Delete
+        | .Do
+        | .Else
+        | .Enum
+        | .Export
+        | .Extends
+        | .False
+        | .Finally
+        | .For
+        | .Function
+        | .If
+        | .Import
+        | .In
+        | .Instanceof
+        | .New
+        | .Null
+        | .Return
+        | .Super
+        | .Switch
+        | .This
+        | .Throw
+        | .True
+        | .Try
+        | .Typeof
+        | .Var
+        | .Void
+        | .While
+        | .With
+}
+
+/// True if `k` is any contextual keyword (JS or TS).
+pub fn TokenKind.is_contextual_keyword(k: TokenKind) -> bool {
+    k is .Implements
+        | .Interface
+        | .Let
+        | .Package
+        | .Private
+        | .Protected
+        | .Public
+        | .Static
+        | .Yield
+        | .Await
+        | .Async
+        | .From
+        | .Get
+        | .Meta
+        | .Of
+        | .Set
+        | .Target
+        | .Accessor
+        | .Using
+        | .Abstract
+        | .Any
+        | .As
+        | .Assert
+        | .Asserts
+        | .BigIntKw
+        | .BooleanKw
+        | .Constructor
+        | .Declare
+        | .Global
+        | .Infer
+        | .Intrinsic
+        | .Is
+        | .Keyof
+        | .Module
+        | .Namespace
+        | .Never
+        | .NumberKw
+        | .ObjectKw
+        | .Out
+        | .Override
+        | .Readonly
+        | .Require
+        | .Satisfies
+        | .StringKw
+        | .SymbolKw
+        | .Type
+        | .UndefinedKw
+        | .Unique
+        | .Unknown
+}
+
+/// True if `k` can appear as an `IdentifierName` (property name, member access, JSX tag/attr).
+pub fn TokenKind.is_identifier_name(k: TokenKind) -> bool {
+    k is .Ident || k.is_reserved_keyword() || k.is_contextual_keyword()
+}
+
+/// True if `k` can be used as an identifier (not a hard-reserved keyword).
+pub fn TokenKind.is_identifier(k: TokenKind) -> bool {
+    k is .Ident || k.is_contextual_keyword()
+}
+
+/// True if `k` is a valid `IdentifierReference` given `[Yield]` and `[Await]` grammar flags.
+priv fn is_ident_ref_kind(k: TokenKind, in_yield: bool, in_await: bool) -> bool {
+    if k is .Yield {
+        return !in_yield
+    }
+    if k is .Await {
+        return !in_await
+    }
+    k.is_identifier()
+}
+
+/// True if `k` is a valid `BindingIdentifier` (allows contextual keywords).
+pub fn TokenKind.is_binding_identifier(k: TokenKind) -> bool {
+    k.is_identifier()
+}
+
+/// True if `k` is an assignment operator (`=`, `+=`, `??=`, etc.).
+pub fn TokenKind.is_assignment_op(k: TokenKind) -> bool {
+    k is .Eq
+        | .PlusEq
+        | .MinusEq
+        | .StarEq
+        | .SlashEq
+        | .PercentEq
+        | .Star2Eq
+        | .ShiftLeftEq
+        | .ShiftRightEq
+        | .ShiftRight3Eq
+        | .AmpEq
+        | .PipeEq
+        | .CaretEq
+        | .Amp2Eq
+        | .Pipe2Eq
+        | .Question2Eq
+}
+
+/// Human-readable display label for diagnostics.
+pub fn TokenKind.label(k: TokenKind) -> str {
+    match k {
+        .Eof => "end of file",
+        .Invalid => "invalid token",
+        .Hashbang => "hashbang",
+        .Ident => "identifier",
+        .PrivateIdent => "private identifier",
+        .Null => "null",
+        .True => "true",
+        .False => "false",
+        .Number => "number",
+        .BigInt => "bigint",
+        .Str => "string",
+        .RegExp => "regexp",
+        .NoSubstitutionTemplate => "template literal",
+        .TemplateHead => "template head",
+        .TemplateMiddle => "template middle",
+        .TemplateTail => "template tail",
+        .JsxText => "JSX text",
+        .Await => "await",
+        .Break => "break",
+        .Case => "case",
+        .Catch => "catch",
+        .Class => "class",
+        .Const => "const",
+        .Continue => "continue",
+        .Debugger => "debugger",
+        .Default => "default",
+        .Delete => "delete",
+        .Do => "do",
+        .Else => "else",
+        .Enum => "enum",
+        .Export => "export",
+        .Extends => "extends",
+        .Finally => "finally",
+        .For => "for",
+        .Function => "function",
+        .If => "if",
+        .Import => "import",
+        .In => "in",
+        .Instanceof => "instanceof",
+        .New => "new",
+        .Return => "return",
+        .Super => "super",
+        .Switch => "switch",
+        .This => "this",
+        .Throw => "throw",
+        .Try => "try",
+        .Typeof => "typeof",
+        .Var => "var",
+        .Void => "void",
+        .While => "while",
+        .With => "with",
+        .Implements => "implements",
+        .Interface => "interface",
+        .Let => "let",
+        .Package => "package",
+        .Private => "private",
+        .Protected => "protected",
+        .Public => "public",
+        .Static => "static",
+        .Yield => "yield",
+        .Async => "async",
+        .From => "from",
+        .Get => "get",
+        .Meta => "meta",
+        .Of => "of",
+        .Set => "set",
+        .Target => "target",
+        .Accessor => "accessor",
+        .Using => "using",
+        .Abstract => "abstract",
+        .Any => "any",
+        .As => "as",
+        .Assert => "assert",
+        .Asserts => "asserts",
+        .BigIntKw => "bigint",
+        .BooleanKw => "boolean",
+        .Constructor => "constructor",
+        .Declare => "declare",
+        .Global => "global",
+        .Infer => "infer",
+        .Intrinsic => "intrinsic",
+        .Is => "is",
+        .Keyof => "keyof",
+        .Module => "module",
+        .Namespace => "namespace",
+        .Never => "never",
+        .NumberKw => "number",
+        .ObjectKw => "object",
+        .Out => "out",
+        .Override => "override",
+        .Readonly => "readonly",
+        .Require => "require",
+        .Satisfies => "satisfies",
+        .StringKw => "string",
+        .SymbolKw => "symbol",
+        .Type => "type",
+        .UndefinedKw => "undefined",
+        .Unique => "unique",
+        .Unknown => "unknown",
+        .LParen => "(",
+        .RParen => ")",
+        .LBrace => "{",
+        .RBrace => "}",
+        .LBrack => "[",
+        .RBrack => "]",
+        .Dot => ".",
+        .Dot3 => "...",
+        .Semicolon => ";",
+        .Comma => ",",
+        .LAngle => "<",
+        .RAngle => ">",
+        .LtEq => "<=",
+        .GtEq => ">=",
+        .Eq2 => "==",
+        .Neq => "!=",
+        .Eq3 => "===",
+        .Neq2 => "!==",
+        .Plus => "+",
+        .Minus => "-",
+        .Star => "*",
+        .Slash => "/",
+        .Percent => "%",
+        .Star2 => "**",
+        .Plus2 => "++",
+        .Minus2 => "--",
+        .ShiftLeft => "<<",
+        .ShiftRight => ">>",
+        .ShiftRight3 => ">>>",
+        .Amp => "&",
+        .Pipe => "|",
+        .Caret => "^",
+        .Bang => "!",
+        .Tilde => "~",
+        .Amp2 => "&&",
+        .Pipe2 => "||",
+        .Question2 => "??",
+        .Question => "?",
+        .QuestionDot => "?.",
+        .Colon => ":",
+        .Eq => "=",
+        .PlusEq => "+=",
+        .MinusEq => "-=",
+        .StarEq => "*=",
+        .SlashEq => "/=",
+        .PercentEq => "%=",
+        .Star2Eq => "**=",
+        .ShiftLeftEq => "<<=",
+        .ShiftRightEq => ">>=",
+        .ShiftRight3Eq => ">>>=",
+        .AmpEq => "&=",
+        .PipeEq => "|=",
+        .CaretEq => "^=",
+        .Amp2Eq => "&&=",
+        .Pipe2Eq => "||=",
+        .Question2Eq => "??=",
+        .Arrow => "=>",
+        .At => "@",
+    }
+}

@@ -1,0 +1,298 @@
+/// Comprehensive TypeScript and JSX/TSX parser tests: complex generics, conditional &
+/// mapped types, template literal types, `satisfies`, `import type`, ambient `.d.ts`,
+/// JSX elements/fragments/namespaces, and TSX `<T>(x: T) => x` disambiguation.
+namespace oxc_parser
+
+test "ts_primitives_unions_intersections_tuples_arrays" {
+    let src = r#"
+        type Prim = any | unknown | never | void | undefined | null | boolean | number | string | bigint | symbol | object
+        type LeadingPipe = | "a" | "b" | 42 | -1 | 10n | true | false
+        type LeadingAmp = & { a: number } & { b: string }
+        type NamedTuple = [first: string, second?: number, ...rest: boolean[]]
+        type Matrix = number[][]
+        type Lookup = { a: { b: number } }["a"]["b"]
+    "#
+    let r = parse(src, .Ts)
+    assert r.is_ok()
+    assert r.program.body.len() == 6
+}
+
+test "ts_nested_generics_and_right_angle_splitting" {
+    // Deeply nested `>>`, `>>>`, `>=` splitting in type arguments and parameters
+    let src = r#"
+        type Nested = Map<string, Array<Set<Record<string, Promise<number>>>>>
+        type WithDefault<T = Array<Map<string, number>>> = T
+        function merge<const in out T extends Record<string, Array<number>> = Record<string, number[]>>(a: T): T {
+            return a
+        }
+        const m: Map<string, Array<number>> = new Map<string, Array<number>>()
+    "#
+    let r = parse(src, .Ts)
+    assert r.is_ok()
+    assert r.program.body.len() == 4
+}
+
+test "ts_conditional_infer_mapped_and_template_literal_types" {
+    let src = r#"
+        type Unwrap<T> = T extends Promise<infer U extends string> ? U : T extends Array<infer V> ? V : never
+        type MutableRequired<T> = { -readonly [K in keyof T]-?: T[K] }
+        type OptionalReadonly<T> = { +readonly [K in keyof T]+?: T[K] }
+        type Getters<T> = {
+            [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K]
+        }
+        type EventName<S extends string> = `on_${S}_changed`
+        type ModType = import("./types").Exported<string, number>
+        type Query = typeof someObj.handler<number>
+        type Ctor = abstract new <T>(arg: T) => Instance<T>
+        type FnType = <T>(a: T, b?: number, ...rest: string[]) => a is T
+    "#
+    let r = parse(src, .Ts)
+    assert r.is_ok()
+    assert r.program.body.len() == 9
+    // Verify Mapped type AST node structure
+    if r.arena.stmts[r.program.body[1].id].kind is .TsTypeAliasDecl { type_ann, .. } {
+        if r.arena.types[type_ann.id].kind is .Mapped { readonly_mod, optional_mod, .. } {
+            assert readonly_mod == .Minus
+            assert optional_mod == .Minus
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "ts_interfaces_enums_namespaces_declare_and_dts" {
+    let src = r#"
+        export interface Service<T> extends Base<T>, Disposable {
+            readonly id: string
+            label?: string
+            get count(): number
+            set count(v: number)
+            run<R>(input: T, opts?: { timeout: number }): Promise<R>
+            (x: number): boolean
+            new (cfg: T): Service<T>
+            readonly [key: string]: unknown
+        }
+        export enum Status {
+            Pending = 0,
+            Active = 1,
+            "In Review" = "in_review",
+        }
+        export const enum BitMask {
+            Read = 1 << 0,
+            Write = 1 << 1,
+        }
+        export namespace Acme.Core.Utils {
+            export function clamp(n: number, lo: number, hi: number): number {
+                return n < lo ? lo : n > hi ? hi : n
+            }
+        }
+        declare module "*.svg" {
+            const url: string
+            export default url
+        }
+        declare global {
+            interface Window {
+                __APP_VERSION__: string
+            }
+        }
+    "#
+    let r = parse(src, .Ts)
+    assert r.is_ok()
+    assert r.program.body.len() == 6
+
+    // Ambient `.d.ts` file without function bodies
+    let dts = r#"
+        declare const VERSION: string
+        declare function createClient<T>(endpoint: string): Promise<T>
+        declare abstract class Transport {
+            protected readonly url: string
+            abstract send(payload: Uint8Array): Promise<void>
+        }
+        export type { Transport }
+    "#
+    let rd = parse(dts, .Dts)
+    assert rd.is_ok()
+    assert rd.program.body.len() == 4
+}
+
+test "ts_expressions_as_satisfies_non_null_generics_vs_comparisons" {
+    let src = r##"
+        const cfg = { port: 8080, host: "localhost" } as const
+        const palette = { red: [255, 0, 0], green: "#00ff00" } satisfies Record<string, string | number[]>
+        const len = maybeStr!.trim()!.length
+        const cast = <string>unknownVal
+        const mapped = map<number, string>(items, (n: number): string => `${n}`)
+        const tagged = sql<UserRow>`SELECT * FROM users`
+        const instantiated = identity<number>
+        const cmp = a < b > c
+        const cmp2 = x < y && y > z
+    "##
+    let r = parse(src, .Ts)
+    assert r.is_ok()
+    assert r.program.body.len() == 9
+
+    // Verify `palette` uses `TsSatisfies`
+    if r.arena.stmts[r.program.body[1].id].kind is .VarDecl { decls, .. } {
+        if decls[0].init is .Some(eid) {
+            assert r.arena.exprs[eid.id].kind is .TsSatisfies { .. }
+        } else {
+            assert false
+        }
+    }
+    // Verify `cmp` (`a < b > c`) parses as Binary(Gt, Binary(Lt, a, b), c) — NOT generic!
+    if r.arena.stmts[r.program.body[7].id].kind is .VarDecl { decls, .. } {
+        if decls[0].init is .Some(eid) {
+            if r.arena.exprs[eid.id].kind is .Binary { op: .Gt, left, .. } {
+                assert r.arena.exprs[left.id].kind is .Binary { op: .Lt, .. }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}
+
+test "ts_classes_modifiers_overloads_and_parameter_properties" {
+    let src = r#"
+        abstract class Repository<T extends { id: string }> implements Readable<T> {
+            public readonly table: string
+            protected abstract prefix: string
+            private cache?: Map<string, T>
+            declare injected: Logger
+            ready!: boolean
+            [key: string]: unknown
+
+            constructor(
+                public readonly name: string,
+                private readonly maxSize: number = 100,
+                protected override tag?: string,
+            ) {
+                this.table = name
+            }
+
+            find(id: string): T | undefined
+            find(ids: string[]): T[]
+            find(arg: string | string[]): T | T[] | undefined {
+                return undefined
+            }
+
+            override toString(): string { return this.table }
+            abstract flush(): Promise<void>
+        }
+    "#
+    let r = parse(src, .Ts)
+    assert r.is_ok()
+    assert r.program.body.len() == 1
+}
+
+test "ts_import_export_type_and_equals" {
+    let src = r#"
+        import type { User, Role as UserRole } from "./models"
+        import type DefaultModel from "./default"
+        import { type Config, createApp } from "./app"
+        import fs = require("node:fs")
+        import Helpers = Acme.Helpers
+        export type { User, UserRole }
+        export type * from "./public-types"
+        export { type Config, createApp }
+        export as namespace MyLib
+        function isUser(x: unknown): x is User { return x !== null }
+        function assertDefined<T>(x: T | undefined): asserts x is T {
+            if (x === undefined) throw new Error("missing")
+        }
+    "#
+    let r = parse(src, .Ts)
+    assert r.is_ok()
+    assert r.program.body.len() == 11
+}
+
+test "ts_contextual_keywords_as_normal_identifiers" {
+    // Contextual TS keywords remain valid JS identifiers when not in declaration position
+    let src = r#"
+        const type = 1
+        const interface = 2
+        const satisfies = 3
+        const readonly = 4
+        const keyof = 5
+        const declare = 6
+        const abstract = 7
+        const override = 8
+        const sum = type + interface + satisfies + readonly + keyof + declare + abstract + override
+    "#
+    let r = parse(src, .Ts)
+    assert r.is_ok()
+    assert r.program.body.len() == 9
+}
+
+test "jsx_elements_fragments_namespaces_members_and_entities" {
+    let src = r##"
+        const view = (
+            <>
+                <header data-testid="hero" aria-label="Main &amp; Nav" disabled>
+                    <svg:svg viewBox="0 0 24 24">
+                        <svg:path xlink:href="#icon" d="M0 0" />
+                    </svg:svg>
+                    <UI.Typography.Title level={1} {...titleProps}>
+                        Hello &lt;World&gt; &#65; {user.name}
+                        {/* ignored comment */}
+                    </UI.Typography.Title>
+                </header>
+                <my-custom-element icon={<Icon name="star" />} />
+            </>
+        )
+    "##
+    let r = parse(src, .Jsx)
+    assert r.is_ok()
+    assert r.program.body.len() == 1
+    // Check decoded HTML entities inside JSX attribute/text
+    let json = to_estree_json(r)
+    assert json.contains("JSXFragment")
+    assert json.contains("JSXNamespacedName")
+    assert json.contains("JSXMemberExpression")
+    assert json.contains("JSXSpreadAttribute")
+    assert json.contains("JSXEmptyExpression")
+    assert json.contains("Main & Nav")
+}
+
+test "tsx_generic_arrow_vs_jsx_disambiguation" {
+    let src = r#"
+        const id1 = <T,>(x: T): T => x
+        const id2 = <T extends string>(x: T) => x.toUpperCase()
+        const id3 = <T = number>(x: T) => [x]
+        const id4 = <const T>(x: T) => x
+        const el1 = <T>hello</T>
+        const el2 = <T />
+        const list = <DataList<User> items={users} render={(u: User) => <li>{u.name}</li>} />
+    "#
+    let r = parse(src, .Tsx)
+    assert r.is_ok()
+    assert r.program.body.len() == 7
+
+    // id1..id4 MUST be ArrowFunc with type_params
+    for idx in 0..4u64 {
+        if r.arena.stmts[r.program.body[idx].id].kind is .VarDecl { decls, .. } {
+            if decls[0].init is .Some(eid) {
+                assert r.arena.exprs[eid.id].kind is .ArrowFunc { type_params: .Some(_), .. }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+    // el1, el2, list MUST be JsxElement
+    for idx in 4..7u64 {
+        if r.arena.stmts[r.program.body[idx].id].kind is .VarDecl { decls, .. } {
+            if decls[0].init is .Some(eid) {
+                assert r.arena.exprs[eid.id].kind is .JsxElement { .. }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    }
+}

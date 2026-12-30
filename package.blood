@@ -1,0 +1,11 @@
+/// `oxc_parser`: pure Blood JavaScript (ES2024), TypeScript, and JSX/TSX lexer,
+/// recursive-descent + Pratt parser, typed arena AST, ESTree JSON serializer,
+/// and pretty-printer/minifier.
+/// Independently ported from `oxc-project/oxc` (`crates/oxc_span`, `crates/oxc_ast`,
+/// `crates/oxc_parser`; MIT License).
+Package {
+    name: "oxc_parser"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
