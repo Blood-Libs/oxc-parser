@@ -97,7 +97,7 @@ blood lint
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.1` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `oxc-project/oxc` (`oxc_parser` 0.165.1) using identical fixtures, identical FNV-1a 64-bit output checksums (`14394244225588053360`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `oxc-project/oxc` (`oxc_parser` 0.165.1) using identical fixtures, identical FNV-1a 64-bit output checksums (`14394244225588053360`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Lex and parse 204 KiB of TypeScript + JSX/TSX + ES2024 source (868 top-level statements) with 0 errors and fold every statement kind and exact byte `(start, end)` span.
 
@@ -105,7 +105,7 @@ Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3
 |---|---:|---:|---|
 | **Native x86_64 speed** (median, 15 ABBA) | 0.902 ms/call | 1.141 ms/call | **Blood 1.26× faster** |
 | **`v0.1.0` → `v0.2.1` speedup** | `1.709 ms` → **`0.902 ms`** | — | **1.89× faster** (2.00× in WASM) |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 8328 KiB | 4748 KiB | 75% |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 8328 KiB | 4748 KiB | +75% |
 | **Native ELF binary** (stripped release) | 452.9 KiB | 1285.9 KiB | -65% |
 | **Release build time** (cold) | 6.2s | 35.5s | 5.7× faster Blood build |
 | **WASM32 speed** (Node V8, 0 host imports) | 1.615 ms/call | 0.954 ms/call | Rust 1.69× faster |
