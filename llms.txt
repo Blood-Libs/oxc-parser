@@ -1,0 +1,32 @@
+# oxc-parser (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) JS (ES2024), TypeScript, and JSX/TSX lexer, arena AST parser, ESTree JSON & printer
+
+- Version: v0.2.1
+- Package name: oxc_parser
+- Install: `blood pkg add github:Blood-Libs/oxc-parser@v0.2.1 --name oxc_parser`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/oxc-parser
+- Docs: https://blood-libs.github.io/oxc-parser/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.902 ms vs Rust 1.141 ms (1.26x Rust/Blood)
+- WASM32: Blood 1.615 ms vs Rust 0.954 ms
+- Native ELF: Blood 452.9 KiB vs Rust 1285.9 KiB (-65%)
+- Peak RSS: Blood 8328 KiB vs Rust 4748 KiB (+75%)
+
+## Modules (11 source files, 14241 LOC, 9 pub fn)
+- `ast.blood` (1445 LOC, 0 pub fn, 77 pub types)
+- `lexer.blood` (1838 LOC, 1 pub fn, 2 pub types)
+- `parser.blood` (563 LOC, 2 pub fn, 2 pub types)
+- `parser_expr.blood` (1349 LOC, 0 pub fn, 0 pub types)
+- `parser_jsx.blood` (469 LOC, 0 pub fn, 0 pub types)
+- `parser_stmt.blood` (1774 LOC, 0 pub fn, 0 pub types)
+- `parser_ts.blood` (1119 LOC, 0 pub fn, 0 pub types)
+- `printer.blood` (1622 LOC, 3 pub fn, 1 pub types)
+- `serialize.blood` (1862 LOC, 2 pub fn, 0 pub types)
+- `span.blood` (331 LOC, 0 pub fn, 6 pub types)
+- `token.blood` (733 LOC, 1 pub fn, 4 pub types)
